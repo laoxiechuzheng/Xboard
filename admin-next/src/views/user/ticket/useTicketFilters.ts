@@ -33,6 +33,8 @@ function createEmailScope(email: string, findUserByEmail: FindEmailUser, revisio
   let failed = false
 
   function resolveUserId() {
+    // 用户列表的通用等值筛选会把纯数字转成数值，不应把非邮箱传给它。
+    if (!email.includes('@')) return Promise.resolve(null)
     if (!lookup) {
       lookup = findUserByEmail(email)
         .then((user) => {

@@ -146,6 +146,19 @@ test('精确无匹配时不取未限定的工单，刷新仍为空；再次提�
   assert.equal(lookups, 2)
 })
 
+test('数字及其他不含 @ 的输入不会被当作邮箱查找，也不会请求未限定的工单', async () => {
+  const f = useTicketFilters(async () => assert.fail('不应进行邮箱查找'))
+  const fetchTickets = async () => assert.fail('不应请求工单列表')
+  f.selectField('email')
+  for (const input of ['0', '123', '未填完整']) {
+    f.updateKeyword(input)
+    assert.equal(f.submitEmail(), true)
+    assert.deepEqual(await f.fetchPage(firstPage, fetchTickets), { data: [], total: 0 })
+  }
+  f.applyQuery({ email: '0', status: 'all' })
+  assert.deepEqual(await f.fetchPage(firstPage, fetchTickets), { data: [], total: 0 })
+})
+
 function deferred<T>() {
   let resolve!: (value: T) => void
   let reject!: (cause: unknown) => void
