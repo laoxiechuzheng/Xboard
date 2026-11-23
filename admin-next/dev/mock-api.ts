@@ -970,6 +970,106 @@ function orderRow(o: MockOrder): Json {
   }
 }
 
+// ------------------------------------------------------------------ tickets
+
+interface MockTicket {
+  id: number
+  user_id: number
+  subject: string
+  level: number
+  status: number
+  reply_status: number
+  created_at: number
+  updated_at: number
+}
+
+// 合成工单：同一用户 11 条，单页选 10 条即可验证翻页；另一用户的工单不应匹配。
+const TICKETS: MockTicket[] = [
+  ...Array.from({ length: 11 }, (_, i) => ({
+    id: 8011 - i,
+    user_id: 3711,
+    subject: i === 0 ? '模拟工单：订阅配置咨询' : i === 1 ? '模拟工单：已处理的套餐问题' : `模拟工单：历史记录 ${i + 1}`,
+    level: i % 3,
+    status: i % 2,
+    reply_status: i % 2,
+    created_at: at(-i - 1, 9),
+    updated_at: at(-i - 1, 10),
+  })),
+  { id: 8012, user_id: 3720, subject: '模拟工单：其他用户', level: 0, status: 0, reply_status: 0, created_at: at(0, 9), updated_at: at(0, 10) },
+]
+
+function ticketUserBrief(id: number) {
+  const user = userById(id)
+  return user ? { id, email: user.email, is_admin: !!user.is_admin, is_staff: false } : null
+}
+
+function ticketRow(ticket: MockTicket) {
+  const user = userById(ticket.user_id)
+  const lastReplyUserId = ticket.reply_status === 1 ? 1 : ticket.user_id
+  return {
+    ...ticket,
+    user: user ? userRow(user) : null,
+    last_reply_user_id: lastReplyUserId,
+    last_reply_user: ticketUserBrief(lastReplyUserId),
+  }
+}
+
+const TICKET_FILTER_FIELDS = ['id', 'user_id', 'level', 'status', 'reply_status'] as const
+const TICKET_SORT_FIELDS = ['id', 'level', 'status', 'reply_status', 'updated_at', 'created_at'] as const
+
+function fetchMockTicket(q: URLSearchParams, res: ServerResponse) {
+  const id = q.get('id')
+  if (id) {
+    const ticket = TICKETS.find((row) => row.id === Number(id))
+    if (!ticket) return send(res, 400, { status: 'fail', message: '工单不存在', data: null })
+    return ok(res, {
+      ...ticketRow(ticket),
+      messages: [{
+        id: ticket.id,
+        user_id: ticket.user_id,
+        ticket_id: ticket.id,
+        message: '这是一条模拟工单消息，用于本机界面验证。',
+        created_at: ticket.created_at,
+        updated_at: ticket.created_at,
+        is_from_user: true,
+        is_from_admin: false,
+        user: ticketUserBrief(ticket.user_id),
+      }],
+    })
+  }
+
+  const email = q.get('email')?.trim()
+  const userId = email ? USERS.find((u) => u.email === email)?.id : undefined
+  let rows = TICKETS.filter((ticket) => !email || ticket.user_id === userId)
+  for (const [key, id] of q) {
+    const match = /^filter\[(\d+)\]\[id\]$/.exec(key)
+    if (!match) continue
+    const param = `filter[${match[1]}][value]`
+    if (id === 'subject') {
+      const text = q.get(param)?.toLowerCase()
+      if (text) rows = rows.filter((ticket) => ticket.subject.toLowerCase().includes(text))
+    }
+    const field = TICKET_FILTER_FIELDS.find((col) => col === id)
+    if (!field) continue
+    const values = Array.from(q).filter(([k]) => k.startsWith(`${param}[`)).map(([, v]) => Number(v))
+    if (values.length) rows = rows.filter((ticket) => values.includes(ticket[field]))
+  }
+  const sort = Array.from(q).flatMap(([key, id]) => {
+    const match = /^sort\[(\d+)\]\[id\]$/.exec(key)
+    const field = TICKET_SORT_FIELDS.find((col) => col === id)
+    return match && field ? [{ field, direction: q.get(`sort[${match[1]}][desc]`) === '1' ? -1 : 1 }] : []
+  })
+  rows.sort((a, b) => {
+    for (const { field, direction } of sort) {
+      const cmp = (a[field] - b[field]) * direction
+      if (cmp) return cmp
+    }
+    return b.updated_at - a.updated_at
+  })
+  const { data, total } = paginate(rows, Number(q.get('current') ?? 1), Number(q.get('pageSize') ?? 20))
+  return send(res, 200, { data: data.map(ticketRow), total })
+}
+
 // ------------------------------------------------------------------ http plumbing
 
 /** filter[0][id]=email&filter[0][value]=eq:x -> [{ id, value }] */
@@ -1040,6 +1140,8 @@ async function handle(path: string, q: URLSearchParams, req: IncomingMessage, re
       return ok(res, [])
     case '/plan/fetch':
       return ok(res, PLANS.map(planRow))
+    case '/ticket/fetch':
+      return fetchMockTicket(q, res)
     case '/user/fetch': {
       let rows = USERS
       for (const f of bracketFilters(q)) {

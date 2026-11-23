@@ -1,8 +1,8 @@
 <script setup lang="ts">
 // 工单管理 /user/ticket (spec content.md §2).
-// Default filter is 处理中 (status=0). Deep links: ?status=0|1|all &email= &reply_status=0|1 &level=0,2 &id=<open detail>.
+// 默认显示处理中；深链接可指定状态、用户 ID / 邮箱、优先级、回复状态和详情工单号。
 import { computed, h, onBeforeUnmount, ref, watch } from 'vue'
-import { useRoute, useRouter, type LocationQuery } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import {
   NButton,
   NCard,
@@ -31,42 +31,57 @@ import {
   TimeOutline,
 } from '@vicons/ionicons5'
 import PageContainer from '@/components/PageContainer.vue'
-import { usePagedTable, type PageQuery, type PageResult } from '@/composables/usePagedTable'
+import { usePagedTable } from '@/composables/usePagedTable'
 import { ApiError } from '@/api/http'
-import { fetchTickets, type TicketFilter, type TicketListItem, type TicketSort } from '@/api/ticket'
+import { fetchTickets, type TicketListItem, type TicketSort } from '@/api/ticket'
+import { findUserByEmail } from '@/api/user'
 import { appState } from '@/stores/app'
 import { formatTime } from '@/utils/format'
 import TicketDetailModal from './ticket/TicketDetailModal.vue'
 import { renderLevelTag, renderStatusTag } from './ticket/TicketTags'
 import { LEVELS, confirmCloseTicket, isClosed, levelMeta } from './ticket/meta'
+import { SEARCH_FIELDS, TicketEmailLookupError, useTicketFilters } from './ticket/useTicketFilters'
 
-type StatusTab = '0' | '1' | 'all'
-type SearchField = 'subject' | 'email' | 'id' | 'user_id'
 type SortKey = 'id' | 'level' | 'status' | 'updated_at' | 'created_at'
 
 const route = useRoute()
 const router = useRouter()
 
 // ---------- filters ----------
-const statusTab = ref<StatusTab>('0')
-const levels = ref<number[]>([])
-const replyStatus = ref<number | null>(null)
-const searchField = ref<SearchField>('subject')
-const keyword = ref('')
-
-const SEARCH_FIELDS: { label: string; value: SearchField; placeholder: string }[] = [
-  { label: '主题', value: 'subject', placeholder: '搜索工单主题...' },
-  { label: '用户邮箱', value: 'email', placeholder: '输入完整邮箱（精确匹配）' },
-  { label: '工单号', value: 'id', placeholder: '输入工单号' },
-  { label: '用户 ID', value: 'user_id', placeholder: '输入用户 ID' },
-]
+const filters = useTicketFilters((email) => findUserByEmail(email, { silent: true }))
+const { statusTab, levels, replyStatus, searchField, keyword, queryFilters, filterKey } = filters
 const searchPlaceholder = computed(() => SEARCH_FIELDS.find((f) => f.value === searchField.value)?.placeholder)
-const numericField = computed(() => searchField.value === 'id' || searchField.value === 'user_id')
-const allowInput = (v: string) => !numericField.value || /^\d*$/.test(v)
-// A non-numeric keyword would be ignored by 工单号 / 用户 ID (and block typing digits): drop it.
-watch(numericField, (numeric) => {
-  if (numeric && !/^\d*$/.test(keyword.value.trim())) keyword.value = ''
+const emailMode = computed(() => searchField.value === 'email')
+const allowInput = (v: string) => (searchField.value !== 'id' && searchField.value !== 'user_id') || /^\d*$/.test(v)
+let emailComposing = false
+const startEmailComposition = () => { emailComposing = true }
+const endEmailComposition = () => { emailComposing = false }
+const emailInputProps = computed(() => {
+  const email = queryFilters.value.email
+  const draft = keyword.value.trim()
+  const scope = email ? `当前范围以提交 ${email} 时匹配的用户为准。` : '尚未按邮箱筛选。'
+  const action = draft && draft !== email ? '输入已更改，按回车或点击搜索。' : '按回车或点击搜索可查看全部状态。'
+  const hint = `${scope}${action}`
+  return {
+    title: hint,
+    autocomplete: 'off',
+    spellcheck: false,
+    'aria-label': '用户邮箱',
+    'aria-description': hint,
+    inputmode: 'email',
+    enterkeyhint: 'search',
+    onCompositionstart: startEmailComposition,
+    onCompositionend: endEmailComposition,
+    onBlur: endEmailComposition,
+  } as const
 })
+
+function onSearchKeydown(e: KeyboardEvent) {
+  if (!emailMode.value || e.key !== 'Enter' || emailComposing || e.isComposing || e.keyCode === 229 || e.repeat) return
+  if (!(e.target instanceof HTMLInputElement)) return
+  e.preventDefault()
+  submitEmailSearch()
+}
 
 const LEVEL_OPTIONS = LEVELS.map((l) => ({ label: l.label, value: l.value }))
 const LEVEL_COLOR: Record<string, string> = {
@@ -86,25 +101,6 @@ const REPLY_OPTIONS = [
   { label: '已回复', value: 1 },
 ]
 
-function buildFilter(): TicketFilter[] {
-  const out: TicketFilter[] = []
-  // Arrays use whereIn; the official string "0" relied on LIKE (spec R-T3).
-  if (statusTab.value !== 'all') out.push({ id: 'status', value: [Number(statusTab.value)] })
-  if (levels.value.length) out.push({ id: 'level', value: [...levels.value] })
-  if (replyStatus.value !== null) out.push({ id: 'reply_status', value: [replyStatus.value] })
-  const kw = keyword.value.trim()
-  if (kw && searchField.value === 'subject') out.push({ id: 'subject', value: kw })
-  if (kw && numericField.value && /^\d+$/.test(kw)) {
-    out.push({ id: searchField.value as 'id' | 'user_id', value: [Number(kw)] })
-  }
-  return out
-}
-
-function emailParam(): string | undefined {
-  const kw = keyword.value.trim()
-  return searchField.value === 'email' && kw ? kw : undefined
-}
-
 // ---------- sorting (single column, server side) ----------
 const sortState = ref<{ key: SortKey; order: 'ascend' | 'descend' } | null>(null)
 
@@ -120,52 +116,37 @@ function buildSort(): TicketSort[] | undefined {
 function onSorter(s: DataTableSortState | DataTableSortState[] | null) {
   const one = Array.isArray(s) ? s[0] : s
   sortState.value = one && one.order ? { key: one.columnKey as SortKey, order: one.order } : null
-  void table.search()
+  runSearch()
 }
 
 const sortOrderOf = (key: SortKey) => (sortState.value?.key === key ? sortState.value.order : false)
 
 // ---------- table ----------
-/** Last list failure (shown instead of the empty text). One orphaned ticket makes the whole list 500 (spec R-T8). */
-const loadError = ref<{ status: number; message: string } | null>(null)
-let fetchSeq = 0
-
-async function fetchPage(q: PageQuery): Promise<PageResult<TicketListItem>> {
-  const my = ++fetchSeq
-  try {
-    const res = await fetchTickets({
-      current: q.current,
-      pageSize: q.pageSize,
-      filter: buildFilter(),
-      sort: buildSort(),
-      email: emailParam(),
-    })
-    if (my === fetchSeq) loadError.value = null
-    return res
-  } catch (e) {
-    if (my === fetchSeq) {
-      loadError.value = e instanceof ApiError ? { status: e.status, message: e.message } : { status: 0, message: '加载失败' }
-      // Do not keep showing the previous total / page count next to the error.
-      table.pagination.itemCount = 0
-    }
-    throw e
-  }
-}
-
-const table = usePagedTable<TicketListItem>(fetchPage, {
-  pageSize: 20,
-  pageSizes: [10, 20, 30, 40, 50, 100, 500],
-  immediate: false,
-})
+const table = usePagedTable<TicketListItem>(
+  (page) => filters.fetchPage(
+    { ...page, sort: buildSort() },
+    (params) => fetchTickets(params, { silent: true }),
+  ),
+  { pageSize: 20, pageSizes: [10, 20, 30, 40, 50, 100, 500], immediate: false },
+)
 table.pagination.showQuickJumper = true
 
+function reloadManually() {
+  filters.retryEmailLookup()
+  return table.reload()
+}
+
 const loadErrorHint = computed(() => {
-  const err = loadError.value
+  const err = table.error.value
   if (!err) return ''
-  if (err.status >= 500) {
-    return `服务器返回：${err.message}。常见原因是存在所属用户已被删除的残留工单（后端无法处理，需在数据库中清理该工单），也可能是服务暂时不可用。`
+  if (err instanceof TicketEmailLookupError) return err.message
+  if (err instanceof ApiError) {
+    if (err.status >= 500) {
+      return `服务器返回：${err.message}。常见原因是存在所属用户已被删除的残留工单（后端无法处理，需在数据库中清理该工单），也可能是服务暂时不可用。`
+    }
+    return err.message
   }
-  return err.message
+  return '加载失败'
 })
 
 const hasFilter = computed(
@@ -178,34 +159,43 @@ const hasFilter = computed(
 )
 
 function resetFilters() {
-  statusTab.value = '0'
-  levels.value = []
-  replyStatus.value = null
-  keyword.value = ''
-  if (sortState.value) {
-    sortState.value = null
-    runSearch()
-  }
+  const hadSort = sortState.value !== null
+  filters.reset()
+  sortState.value = null
+  if (hadSort || filterKey.value !== lastKey) runSearch()
 }
 
-// Filter changes reload from page 1 (spec R-T3). The request key de-duplicates: a deep link that
-// already searched, or a field switch with an empty keyword, does not fire a second request.
-const filterKey = computed(() => JSON.stringify([buildFilter(), emailParam() ?? null]))
+const filterScope = computed(() => JSON.stringify([
+  statusTab.value, levels.value, replyStatus.value, searchField.value,
+]))
 let lastKey = ''
+let searchTimer: ReturnType<typeof setTimeout> | undefined
 function runSearch() {
+  clearTimeout(searchTimer)
+  if (filterKey.value !== lastKey) {
+    // 切换筛选时不让旧结果暂时显示成新范围的工单。
+    table.data.value = []
+    table.error.value = null
+    table.pagination.itemCount = 0
+  }
   lastKey = filterKey.value
   void table.search()
 }
-let searchTimer: ReturnType<typeof setTimeout> | undefined
-function scheduleSearch(delay: number) {
-  clearTimeout(searchTimer)
-  searchTimer = setTimeout(() => {
-    if (filterKey.value !== lastKey) runSearch()
-  }, delay)
+
+function submitEmailSearch() {
+  if (filters.submitEmail()) runSearch()
 }
-watch([statusTab, levels, replyStatus, searchField], () => scheduleSearch(0))
-// Typing is debounced; clearing (× button, field switch) searches right away.
-watch(keyword, (v) => scheduleSearch(v.trim() ? 350 : 0))
+
+// 仅旧的实时关键词搜索需要防抖；邮箱草稿不改变请求参数。
+watch([filterKey, filterScope], ([key, scope], [, previousScope]) => {
+  clearTimeout(searchTimer)
+  if (key === lastKey) return
+  if (scope === previousScope && !emailMode.value && keyword.value.trim()) {
+    searchTimer = setTimeout(runSearch, 350)
+  } else {
+    runSearch()
+  }
+})
 onBeforeUnmount(() => clearTimeout(searchTimer))
 
 // ---------- detail (declared before the deep-link watcher, which may open it immediately) ----------
@@ -220,40 +210,6 @@ function openDetail(row: Pick<TicketListItem, 'id' | 'status'>) {
 }
 
 // ---------- deep links ----------
-function first(q: LocationQuery, key: string): string | null {
-  const v = q[key]
-  const s = Array.isArray(v) ? v[0] : v
-  return typeof s === 'string' && s.trim() !== '' ? s.trim() : null
-}
-
-function applyQuery(q: LocationQuery) {
-  const st = first(q, 'status')
-  statusTab.value = st === '1' || st === 'all' ? st : '0'
-  const lv = first(q, 'level')
-  levels.value = lv
-    ? lv
-        .split(',')
-        .map(Number)
-        .filter((n) => n === 0 || n === 1 || n === 2)
-    : []
-  const rs = first(q, 'reply_status')
-  replyStatus.value = rs === '0' || rs === '1' ? Number(rs) : null
-  const email = first(q, 'email')
-  const uid = first(q, 'user_id')
-  if (email) {
-    searchField.value = 'email'
-    keyword.value = email
-  } else if (uid && /^\d+$/.test(uid)) {
-    searchField.value = 'user_id'
-    keyword.value = uid
-  } else {
-    searchField.value = 'subject'
-    keyword.value = ''
-  }
-  const id = first(q, 'id')
-  if (id && /^\d+$/.test(id)) openDetail({ id: Number(id), status: st === '1' ? 1 : 0 })
-}
-
 let appliedQuery = ''
 watch(
   () => route.query,
@@ -262,7 +218,9 @@ watch(
     const key = JSON.stringify(q)
     if (key === appliedQuery) return
     appliedQuery = key
-    applyQuery(q)
+    const detail = filters.applyQuery(q)
+    if (detail) openDetail(detail)
+    else detailShow.value = false
     runSearch()
   },
   { immediate: true },
@@ -421,7 +379,8 @@ const columns = computed(() => (appState.isMobile ? mobileColumns.value : deskto
 const rowProps = (row: TicketListItem) => ({ class: 'ticket-row', onClick: () => openDetail(row) })
 
 const emptyText = computed(() => {
-  if (keyword.value.trim() || levels.value.length || replyStatus.value !== null) return '没有符合条件的工单'
+  if (queryFilters.value.email) return '没有符合条件的工单，请核对完整邮箱（精确匹配）或调整筛选。'
+  if ((!emailMode.value && keyword.value.trim()) || levels.value.length || replyStatus.value !== null) return '没有符合条件的工单'
   if (statusTab.value === '0') return '暂无处理中工单'
   if (statusTab.value === '1') return '暂无已关闭工单'
   return '暂无工单'
@@ -459,19 +418,35 @@ const emptyText = computed(() => {
         />
         <n-input-group class="search-group">
           <n-select
-            v-model:value="searchField"
+            :value="searchField"
             :options="SEARCH_FIELDS"
             :consistent-menu-width="false"
             class="field-select"
+            @update:value="filters.selectField"
           />
           <n-input
-            v-model:value="keyword"
+            :value="keyword"
             clearable
             :allow-input="allowInput"
             :placeholder="searchPlaceholder"
+            :input-props="emailMode ? emailInputProps : undefined"
             class="search-input"
+            @update:value="filters.updateKeyword"
+            @keydown="onSearchKeydown"
           >
-            <template #prefix><n-icon><search-outline /></n-icon></template>
+            <template #prefix>
+              <n-button
+                v-if="emailMode"
+                text
+                size="small"
+                aria-label="按邮箱搜索工单"
+                title="按回车或点击搜索"
+                @click="submitEmailSearch"
+              >
+                <n-icon><search-outline /></n-icon>
+              </n-button>
+              <n-icon v-else><search-outline /></n-icon>
+            </template>
           </n-input>
         </n-input-group>
         <n-button v-if="hasFilter" quaternary @click="resetFilters">重置</n-button>
@@ -484,7 +459,7 @@ const emptyText = computed(() => {
               size="small"
               :loading="table.loading.value"
               aria-label="刷新"
-              @click="table.reload()"
+              @click="reloadManually"
             >
               <template #icon><n-icon><refresh-outline /></n-icon></template>
             </n-button>
@@ -509,7 +484,7 @@ const emptyText = computed(() => {
       >
         <template #empty>
           <n-result
-            v-if="loadError"
+            v-if="!table.loading.value && table.error.value"
             status="error"
             size="small"
             title="工单列表加载失败"
@@ -517,13 +492,13 @@ const emptyText = computed(() => {
             class="load-error"
           >
             <template #footer>
-              <n-button size="small" @click="table.reload()">
+              <n-button size="small" @click="reloadManually">
                 <template #icon><n-icon><refresh-outline /></n-icon></template>
                 重试
               </n-button>
             </template>
           </n-result>
-          <n-empty v-else :description="emptyText" />
+          <n-empty v-else-if="!table.loading.value" :description="emptyText" />
         </template>
       </n-data-table>
     </n-card>

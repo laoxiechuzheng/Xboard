@@ -4,6 +4,7 @@ namespace App\Http\Controllers\V2\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\Ticket;
+use App\Models\User;
 use App\Services\TicketService;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\Request;
@@ -78,9 +79,14 @@ class TicketController extends Controller
                 $query->whereIn('reply_status', $request->input('reply_status'));
             })
             ->when($request->has('email'), function ($query) use ($request) {
-                $query->whereHas('user', function ($q) use ($request) {
-                    $q->where('email', $request->input('email'));
-                });
+                $email = $request->input('email');
+                if (!is_string($email) || $email === '') {
+                    $query->whereIn('v2_ticket.user_id', []);
+                    return;
+                }
+
+                // 在工单查询中解析当前邮箱，避免查询间隙的邮箱变更影响归属。
+                $query->whereIn('v2_ticket.user_id', User::query()->select('id')->where('email', $email));
             });
 
         $this->applyFiltersAndSorts($request, $ticketModel);

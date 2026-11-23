@@ -91,11 +91,11 @@ export interface Paginated<T> {
  * GET /user/fetch (route is `any`). GET keeps list queries out of the admin audit log
  * (spec R-17); nested filter/sort are serialized in PHP bracket style.
  */
-export function fetchUsers(params: UserFetchParams) {
+export function fetchUsers(params: UserFetchParams, opts: { silent?: boolean } = {}) {
   const query: Query = { current: params.current, pageSize: params.pageSize }
   if (params.filter?.length) query.filter = params.filter.map((f) => ({ ...f }))
   if (params.sort?.length) query.sort = params.sort.map((s) => ({ id: s.id, desc: s.desc ? 1 : 0 }))
-  return http.get<Paginated<UserRow>>('/user/fetch', query)
+  return http.get<Paginated<UserRow>>('/user/fetch', query, opts)
 }
 
 /** Single fresh row (same units as the list). getUserInfoById returns raw cents and 500s on unknown ids. */
@@ -108,12 +108,11 @@ export async function fetchUserRow(id: number): Promise<UserRow | null> {
 export const normalizeEmail = (email: string) => email.trim().toLowerCase()
 
 /**
- * Exact email lookup (used to validate the inviter before saving). Normalized first because
- * `eq:` is case-sensitive on SQLite while `byEmail` is not.
+ * Exact email lookup. Normalized first because `eq:` is case-sensitive on SQLite while `byEmail` is not.
  */
-export async function findUserByEmail(email: string): Promise<UserRow | null> {
+export async function findUserByEmail(email: string, opts: { silent?: boolean } = {}): Promise<UserRow | null> {
   const value = `eq:${normalizeEmail(email)}`
-  const res = await fetchUsers({ current: 1, pageSize: 1, filter: [{ id: 'email', value }] })
+  const res = await fetchUsers({ current: 1, pageSize: 1, filter: [{ id: 'email', value }] }, opts)
   return res.data?.[0] ?? null
 }
 

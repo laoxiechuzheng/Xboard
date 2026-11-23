@@ -60,6 +60,13 @@ function openLoginLog() {
   void router.push({ path: '/user/login-log', query: { user_id: String(id) } })
 }
 
+function openTicketHistory() {
+  const id = props.user?.id
+  if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) return
+  emit('update:show', false)
+  void router.push({ path: '/user/ticket', query: { status: 'all', user_id: String(id) } })
+}
+
 const status = computed(() => {
   const u = props.user
   if (!u) return { label: '', type: 'default' as const }
@@ -95,7 +102,13 @@ function openInviter() {
       </div>
 
       <section class="group">
-        <h4>基本信息</h4>
+        <div class="group-head">
+          <h4>基本信息</h4>
+          <n-button text size="tiny" type="primary" icon-placement="right" @click="openTicketHistory">
+            历史工单
+            <template #icon><n-icon><arrow-forward-outline /></n-icon></template>
+          </n-button>
+        </div>
         <div class="kv"><span class="k">邮箱</span><span class="v"><copy-text :text="user.email" /></span></div>
         <div v-if="user.phone_auth_enabled" class="kv"><span class="k">手机号</span><span class="v">{{ dash(user.phone) }}</span></div>
         <div class="kv"><span class="k">UUID</span><span class="v"><copy-text :text="user.uuid" mono /></span></div>

@@ -220,7 +220,7 @@
 | `sort` | `Array<{id:string, desc:boolean}>` | 逐项 `orderBy(id, desc?DESC:ASC)`；**缺 `desc` 键会 500**；之后总是追加 `latest('updated_at')` | 是 |
 | `status` | int | `where('status', value)`；**键存在即生效**，空串会被转 null → `whereNull` → 结果为空 | 否 |
 | `reply_status` | int[] | `whereIn('reply_status', value)`，必须是数组 | 否 |
-| `email` | string | `whereHas('user', email = value)` **精确匹配**；空串同样会导致结果为空 | 否 |
+| `email` | string | 精确匹配用户的当前邮箱，在同一条查询中选出用户 ID，再按 `v2_ticket.user_id` 匹配；空值、异常类型或未匹配返回空列表 | 否 |
 
 默认排序：用户 `sort` 之后按 `updated_at DESC`。可用于 filter 的有效列：`id`、`user_id`、`subject`、`level`、`status`、`reply_status`、`last_reply_user_id`、`created_at`、`updated_at`。可用于 sort 的同上。
 
