@@ -516,18 +516,27 @@ class TrafficCycleService
 
         DB::transaction(function () use ($user, $params, $options, $adminId, $now) {
             $this->lockUser($user);
-            $cycle = $this->reconcileLocked($user, $now);
-            $before = $this->stateOf($user);
-            $user->fill($params);
-            $after = $this->stateOf($user);
-
-            $change = $this->computeAdminChange($cycle, $before, $after, $options, $now);
-            if ($change['errors']) {
-                throw new ApiException($change['errors'][0], 422);
-            }
-            $this->applyAdminChange($user, $cycle, $change, $before, $adminId, $now);
-            $user->save();
+            $this->applyLockedAdminUpdate($user, $params, $options, $adminId, $now);
         });
+    }
+
+    /** The caller owns the transaction and the user row lock. */
+    public function applyLockedAdminUpdate(User $lockedUser, array $params, array $options, ?int $adminId = null, ?int $now = null): void
+    {
+        $now ??= $this->now();
+        $cycle = $this->reconcileLocked($lockedUser, $now);
+        $before = $this->stateOf($lockedUser);
+        $lockedUser->fill($params);
+        $after = $this->stateOf($lockedUser);
+
+        $change = $this->computeAdminChange($cycle, $before, $after, $options, $now);
+        if ($change['errors']) {
+            throw new ApiException($change['errors'][0], 422);
+        }
+        $this->applyAdminChange($lockedUser, $cycle, $change, $before, $adminId, $now);
+        if (!$lockedUser->save()) {
+            throw new ApiException('保存失败', 500);
+        }
     }
 
     /**

@@ -197,6 +197,9 @@ class UserService
     {
         $optionalFields = [
             'invite_user_id',
+            'register_invite_user_id',
+            'register_invite_code_id',
+            'register_invite_code',
             'telegram_id',
             'group_id',
             'speed_limit',

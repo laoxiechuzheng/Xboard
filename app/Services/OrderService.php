@@ -227,9 +227,13 @@ class OrderService
     public function setInvite(User $user): void
     {
         $order = $this->order;
-        if ($user->invite_user_id && ($order->total_amount <= 0))
+        if (!$user->invite_user_id) {
             return;
+        }
         $order->invite_user_id = $user->invite_user_id;
+        if ($order->total_amount <= 0) {
+            return;
+        }
         $inviter = User::find($user->invite_user_id);
         if (!$inviter)
             return;

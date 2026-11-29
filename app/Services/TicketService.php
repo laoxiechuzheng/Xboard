@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Exceptions\ApiException;
 use App\Jobs\SendEmailJob;
+use App\Models\CommissionWithdrawRequest;
 use App\Models\Ticket;
 use App\Models\TicketMessage;
 use App\Models\User;
@@ -54,37 +55,77 @@ class TicketService
 
     public function createTicket($userId, $subject, $level, $message)
     {
-        try {
-            DB::beginTransaction();
-            if (Ticket::where('status', 0)->where('user_id', $userId)->lockForUpdate()->first()) {
-                DB::rollBack();
-                throw new ApiException('存在未关闭的工单');
+        return DB::transaction(function () use ($userId, $subject, $level, $message) {
+            // Regular and withdrawal tickets share the same one-open-ticket rule and user row lock.
+            $this->lockTicketUser($userId);
+            return $this->createLockedTicket($userId, $subject, $level, $message);
+        });
+    }
+
+    public function createWithdrawTicket(int $userId, string $subject, int $level, string $message, array $withdrawMeta): Ticket
+    {
+        return DB::transaction(function () use ($userId, $subject, $level, $message, $withdrawMeta) {
+            $user = $this->lockTicketUser($userId);
+            $balance = (int) $user->commission_balance;
+            $limitCents = CommissionLedgerService::withdrawLimitCents();
+            if ($balance < $limitCents) {
+                throw new ApiException(__('The current required minimum withdrawal commission is :limit', ['limit' => $limitCents / 100]), 422);
             }
-            $ticket = Ticket::create([
-                'user_id' => $userId,
-                'subject' => $subject,
-                'level' => $level,
-                'reply_status' => Ticket::REPLY_STATUS_WAITING,
-                'last_reply_user_id' => $userId,
-            ]);
-            if (!$ticket) {
-                throw new ApiException('工单创建失败');
+            $requested = $withdrawMeta['requested_amount'] ?? null;
+            if ($requested !== null && ($requested < $limitCents || $requested > $balance)) {
+                throw new ApiException('提现申请金额不能低于最低门槛且不能超过当前可用佣金', 422);
             }
-            $ticketMessage = TicketMessage::create([
+
+            $ticket = $this->createLockedTicket($userId, $subject, $level, $message);
+            $withdrawal = new CommissionWithdrawRequest([
                 'user_id' => $userId,
                 'ticket_id' => $ticket->id,
-                'message' => $message
+                'withdraw_method' => $withdrawMeta['withdraw_method'],
+                'withdraw_account' => $withdrawMeta['withdraw_account'],
+                'requested_amount' => $requested,
+                'balance_snapshot' => $balance,
             ]);
-            if (!$ticketMessage) {
-                DB::rollBack();
-                throw new ApiException('工单消息创建失败');
+            if (!$withdrawal->save()) {
+                throw new ApiException('提现申请创建失败', 500);
             }
-            DB::commit();
+
             return $ticket;
-        } catch (\Exception $e) {
-            DB::rollBack();
-            throw $e;
+        });
+    }
+
+    private function lockTicketUser(int $userId): User
+    {
+        $user = User::whereKey($userId)->lockForUpdate()->first();
+        if (!$user) {
+            throw new ApiException(__('The user does not exist'), 400);
         }
+
+        return $user;
+    }
+
+    private function createLockedTicket(int $userId, string $subject, int $level, string $message): Ticket
+    {
+        if (Ticket::where('user_id', $userId)->where('status', Ticket::STATUS_OPENING)->exists()) {
+            throw new ApiException('存在未关闭的工单', 400);
+        }
+
+        $ticket = new Ticket([
+            'user_id' => $userId,
+            'subject' => $subject,
+            'level' => $level,
+            'reply_status' => Ticket::REPLY_STATUS_WAITING,
+            'last_reply_user_id' => $userId,
+        ]);
+        if (!$ticket->save()) {
+            throw new ApiException('工单创建失败', 400);
+        }
+
+        $ticketMessage = new TicketMessage(['user_id' => $userId, 'ticket_id' => $ticket->id, 'message' => $message]);
+        if (!$ticketMessage->save()) {
+            throw new ApiException('工单消息创建失败', 400);
+        }
+
+        return $ticket;
     }
 
     // 半小时内不再重复通知

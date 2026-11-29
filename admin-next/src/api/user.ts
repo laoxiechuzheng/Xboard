@@ -1,6 +1,7 @@
 // User management APIs (spec users.md §2–§10).
 import { http, type Query } from '@/api/http'
 import type { CycleUpdateParams } from '@/api/trafficCycle'
+import type { CommissionUpdateFields } from '@/views/user/user/commission/commissionForm'
 
 /** Row returned by user/fetch (`transformUserData`): money already in 元, traffic in bytes, times in unix seconds. */
 export interface UserRow {
@@ -126,13 +127,12 @@ export async function countUsers(filter?: UserFilter[]): Promise<number> {
  * POST /user/update payload: `id` plus changed fields. balance/commission_balance in 元, traffic in bytes.
  * cycle_* (traffic cycle backend) are only sent when the edit drawer shows its 周期影响 section.
  */
-export interface UserUpdatePayload extends CycleUpdateParams {
+export interface UserUpdatePayload extends CycleUpdateParams, CommissionUpdateFields {
   id: number
   email?: string
   invite_user_email?: string | null
   password?: string | null
   balance?: number
-  commission_balance?: number
   u?: number
   d?: number
   transfer_enable?: number
@@ -151,8 +151,8 @@ export interface UserUpdatePayload extends CycleUpdateParams {
   phone?: string | null
 }
 
-export function updateUser(payload: UserUpdatePayload) {
-  return http.post<boolean>('/user/update', payload)
+export function updateUser(payload: UserUpdatePayload, opts: { silent?: boolean } = {}) {
+  return http.post<boolean>('/user/update', payload, opts)
 }
 
 export interface UserGeneratePayload {

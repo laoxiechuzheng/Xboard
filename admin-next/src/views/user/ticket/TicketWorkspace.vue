@@ -37,7 +37,7 @@ const emit = defineEmits<{
   /** Something changed server-side (reply / close): parent list should reload. */
   changed: []
   close: []
-  'user-info': [TicketUser]
+  'user-info': [TicketUser, number]
   traffic: [TicketUser]
 }>()
 
@@ -300,7 +300,7 @@ function onKeydown(e: KeyboardEvent) {
           <div v-if="user" class="quick">
             <n-tooltip>
               <template #trigger>
-                <n-button size="small" quaternary circle aria-label="用户信息" @click="user && emit('user-info', user)">
+                <n-button size="small" quaternary circle aria-label="用户信息" @click="user && emit('user-info', user, activeId)">
                   <template #icon><n-icon><person-circle-outline /></n-icon></template>
                 </n-button>
               </template>

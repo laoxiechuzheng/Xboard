@@ -1,6 +1,8 @@
 <?php
 namespace App\Http\Routes\V2;
 
+use App\Http\Controllers\V2\Admin\AffiliateController;
+
 use App\Http\Controllers\V2\Admin\ConfigController;
 use App\Http\Controllers\V2\Admin\MailTemplateController;
 use App\Http\Controllers\V2\Admin\PlanController;
@@ -124,11 +126,16 @@ class AdminRoute
                 $router->post('/detail', [OrderController::class, 'detail']);
             });
 
+            $router->get('/affiliate/invites', [AffiliateController::class, 'invites']);
+            $router->get('/affiliate/orders', [AffiliateController::class, 'orders']);
+            $router->get('/affiliate/ledger', [AffiliateController::class, 'ledger']);
+
             // User
             $router->group([
                 'prefix' => 'user'
             ], function ($router) {
                 $router->any('/fetch', [UserController::class, 'fetch']);
+                $router->get('/commission/context', [AffiliateController::class, 'commissionContext']);
                 $router->post('/update', [UserController::class, 'update']);
                 $router->get('/getUserInfoById', [UserController::class, 'getUserInfoById']);
                 $router->post('/generate', [UserController::class, 'generate']);

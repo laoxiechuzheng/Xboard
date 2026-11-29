@@ -60,6 +60,7 @@ export const menuGroups: MenuGroup[] = [
     children: [
       { path: '/finance/plan', title: '套餐管理' },
       { path: '/finance/order', title: '订单管理' },
+      { path: '/finance/affiliate', title: '邀请与佣金' },
       { path: '/finance/coupon', title: '优惠券管理' },
       { path: '/finance/gift-card', title: '礼品卡管理' },
     ],

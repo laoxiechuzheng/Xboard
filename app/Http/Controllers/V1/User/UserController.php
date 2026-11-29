@@ -12,6 +12,7 @@ use App\Models\Ticket;
 use App\Models\User;
 use App\Services\Auth\LoginService;
 use App\Services\AuthService;
+use App\Services\CommissionLedgerService;
 use App\Services\Plugin\HookManager;
 use App\Services\UserService;
 use App\Utils\CacheKey;
@@ -192,21 +193,23 @@ class UserController extends Controller
 
     public function transfer(UserTransfer $request)
     {
-        $amount = $request->input('transfer_amount');
+        $amount = (int) $request->input('transfer_amount');
         try {
             DB::transaction(function () use ($request, $amount) {
                 $user = User::lockForUpdate()->find($request->user()->id);
                 if (!$user) {
                     throw new \Exception(__('The user does not exist'));
                 }
-                if ($amount > $user->commission_balance) {
+                $before = (int) $user->commission_balance;
+                if ($amount > $before) {
                     throw new \Exception(__('Insufficient commission balance'));
                 }
-                $user->commission_balance -= $amount;
+                $user->commission_balance = $before - $amount;
                 $user->balance += $amount;
                 if (!$user->save()) {
                     throw new \Exception(__('Transfer failed'));
                 }
+                app(CommissionLedgerService::class)->recordUserTransfer($user, $amount, $before, (int) $user->commission_balance);
             });
         } catch (\Exception $e) {
             return $this->fail([400, $e->getMessage()]);

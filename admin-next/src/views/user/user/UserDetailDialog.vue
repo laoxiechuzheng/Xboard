@@ -67,6 +67,14 @@ function openTicketHistory() {
   void router.push({ path: '/user/ticket', query: { status: 'all', user_id: String(id) } })
 }
 
+function openAffiliate(tab: 'invites' | 'ledger') {
+  const id = props.user?.id
+  if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) return
+  emit('update:show', false)
+  const query = tab === 'invites' ? { tab, invite_user_id: String(id) } : { tab, user_id: String(id) }
+  void router.push({ path: '/finance/affiliate', query })
+}
+
 const status = computed(() => {
   const u = props.user
   if (!u) return { label: '', type: 'default' as const }
@@ -148,7 +156,13 @@ function openInviter() {
       </section>
 
       <section class="group">
-        <h4>财务信息</h4>
+        <div class="group-head">
+          <h4>财务信息</h4>
+          <n-button text size="tiny" type="primary" icon-placement="right" @click="openAffiliate('ledger')">
+            扣除与提现记录
+            <template #icon><n-icon><arrow-forward-outline /></n-icon></template>
+          </n-button>
+        </div>
         <div class="kv"><span class="k">余额</span><span class="v num">{{ money(user.balance) }}</span></div>
         <div class="kv"><span class="k">佣金余额</span><span class="v num">{{ money(user.commission_balance) }}</span></div>
         <div class="kv"><span class="k">佣金类型</span><span class="v">{{ commissionTypeLabel(user.commission_type) }}</span></div>
@@ -193,15 +207,27 @@ function openInviter() {
         <div class="kv"><span class="k">在线设备</span><span class="v num">{{ user.online_count || 0 }}</span></div>
       </section>
 
-      <section v-if="user.invite_user" class="group">
-        <h4>邀请信息</h4>
-        <div class="kv">
-          <span class="k">邀请人</span>
-          <span class="v">
-            <n-button text type="primary" @click="openInviter">{{ user.invite_user.email }}</n-button>
-          </span>
+      <section class="group">
+        <div class="group-head">
+          <h4>邀请信息</h4>
+          <n-button text size="tiny" type="primary" icon-placement="right" title="查看 TA 邀请的用户与佣金" @click="openAffiliate('invites')">
+            查看邀请明细
+            <template #icon><n-icon><arrow-forward-outline /></n-icon></template>
+          </n-button>
         </div>
-        <div class="kv"><span class="k">邀请人ID</span><span class="v num">{{ user.invite_user.id }}</span></div>
+        <template v-if="user.invite_user">
+          <div class="kv">
+            <span class="k">邀请人</span>
+            <span class="v">
+              <n-button text type="primary" @click="openInviter">{{ user.invite_user.email }}</n-button>
+            </span>
+          </div>
+          <div class="kv"><span class="k">邀请人ID</span><span class="v num">{{ user.invite_user.id }}</span></div>
+        </template>
+        <div v-else class="kv">
+          <span class="k">邀请人</span>
+          <span class="v muted">无上级（直接注册或已解除绑定）</span>
+        </div>
       </section>
 
       <section class="group">

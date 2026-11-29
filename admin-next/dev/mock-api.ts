@@ -4,6 +4,7 @@
 // vite.config.ts only adds this plugin for `vite dev`, so it never reaches the build. All data is fake.
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Plugin } from 'vite'
+import type { AffiliateOrderRow, CommissionContext, CommissionState, InviteRow, LedgerRow, LedgerType, OrderSummary, WithdrawCandidate } from '../src/api/affiliate.ts'
 
 type Json = Record<string, unknown>
 
@@ -849,7 +850,7 @@ function userRow(u: MockUser): Json {
     invite_user_id: null,
     telegram_id: null,
     balance: 0,
-    commission_balance: 0,
+    commission_balance: (commissionBalances.get(u.id) ?? 0) / 100,
     commission_type: 0,
     commission_rate: null,
     discount: null,
@@ -985,6 +986,10 @@ interface MockTicket {
 
 // 合成工单：同一用户 11 条，单页选 10 条即可验证翻页；另一用户的工单不应匹配。
 const TICKETS: MockTicket[] = [
+  ...[8013, 8014, 8015].map((id, i) => ({
+    id, user_id: 3711, subject: ['[提现申请] 本工单由系统发出', '[提现申请] USDT 分批打款', '[提现申请] 历史工单'][i],
+    level: 2, status: 0, reply_status: 0, created_at: at(-i, 9), updated_at: at(-i, 10),
+  })),
   ...Array.from({ length: 11 }, (_, i) => ({
     id: 8011 - i,
     user_id: 3711,
@@ -1112,6 +1117,232 @@ function paginate<T>(rows: T[], page: number, size: number) {
   return { total: rows.length, current_page: page, per_page: size, last_page: Math.max(1, Math.ceil(rows.length / size)), data: rows.slice((page - 1) * size, page * size) }
 }
 
+
+const affiliateMeta = { currency: 'CNY', currency_symbol: '¥' }
+const withdrawMethods = ['支付宝', 'USDT']
+const commissionBalances = new Map([[3711, 25000], [3720, 99999], [7002, -1200]])
+const recordedCommissionWrites = new Map<string, string>()
+
+const affiliateOrders: AffiliateOrderRow[] = ([
+  'confirmed', 'pending_confirm', 'paying', 'order_unpaid', 'order_cancelled', 'order_discounted', 'no_commission', 'invalid', 'settled_zero',
+] as const).map((state, i) => {
+  const base = ORDERS[2]
+  const buyer = USERS[i % 4]
+  const inviter = USERS[i % 2 === 0 ? 4 : 1]
+  const another = USERS[5]
+  const created = at(-i - 1, 12)
+  const status = state === 'order_unpaid' ? 0 : state === 'order_cancelled' ? 2 : state === 'order_discounted' ? 4 : state === 'paying' ? 1 : 3
+  const paid = status !== 0 && status !== 2
+  const logs = i === 0 ? [
+    { id: 311, invite_user_id: inviter.id, invite_user_email: inviter.email, get_amount: 990, created_at: created + 3600 },
+    { id: 312, invite_user_id: inviter.id, invite_user_email: inviter.email, get_amount: 990, created_at: created + 7200 },
+    { id: 313, invite_user_id: another.id, invite_user_email: another.email, get_amount: 330, created_at: created + 7210 },
+  ] : []
+  return {
+    order_id: i === 0 ? base.id : 8800 + i,
+    trade_no: i === 0 ? base.trade_no : '20261129' + String(300000 + i) + 'abcdef0123456789',
+    plan_id: base.plan_id, plan_name: planById(base.plan_id)?.name ?? null, order_type: base.type,
+    period: base.period, order_status: status, user_id: buyer.id, user_email: buyer.email,
+    invite_user_id: inviter.id, invite_user_email: inviter.email,
+    buyer_current_invite_user_id: i === 0 ? another.id : inviter.id,
+    buyer_current_invite_user_email: i === 0 ? another.email : inviter.email,
+    total_amount: 9900, balance_amount: paid ? 1200 : 0, paid_amount: paid ? 11100 : 0, handling_amount: 300,
+    order_commission_balance: paid && state !== 'no_commission' ? 1980 : 0,
+    actual_commission_balance: i === 0 ? 2310 : null,
+    logged_commission_total: logs.reduce((sum, log) => sum + log.get_amount, 0),
+    commission_status: state === 'invalid' ? 3 : state === 'settled_zero' || state === 'confirmed' ? 2 : state === 'paying' ? 1 : 0,
+    commission_state: state,
+    commission_anomaly: i === 0 ? 'duplicate_payout_logs' : state === 'settled_zero' ? 'settled_without_log' : null,
+    commission_logs: logs,
+    created_at: created, paid_at: paid ? created + 120 : null, commission_confirmed_at: logs.at(-1)?.created_at ?? null,
+  }
+})
+
+const affiliateInvites: InviteRow[] = Array.from({ length: 26 }, (_, i) => {
+  const buyer = i < 6 ? USERS[i] : { id: 1024 + i, email: 'invitee' + (1024 + i) + '@example.com', created_at: at(-i - 1, 9) }
+  const inviter = i === 2 ? USERS[5] : USERS[4]
+  const attribution = i === 3 ? 'unassigned' : i === 1 ? 'reassigned' : i % 3 === 2 ? 'legacy_unknown' : 'invite_code'
+  const original = attribution === 'reassigned' ? USERS[5] : inviter
+  const hasCode = attribution === 'invite_code' || attribution === 'reassigned'
+  const consumed = i % 2 === 0
+  return {
+    user_id: buyer.id, email: buyer.email, registered_at: buyer.created_at,
+    invite_user_id: attribution === 'unassigned' ? null : inviter.id,
+    invite_user_email: attribution === 'unassigned' ? null : inviter.email,
+    register_invite_user_id: hasCode ? original.id : null, register_invite_user_email: hasCode ? original.email : null,
+    register_invite_code_id: hasCode ? 15 : null, register_invite_code: hasCode ? 'AB12CD34' : null,
+    attribution_source: attribution, has_consumed: consumed, order_count: consumed ? 3 : 1, paid_order_count: consumed ? 2 : 0,
+    consumed_amount: consumed ? 19800 : 0, pending_commission: consumed ? 990 : 0, earned_commission: consumed ? 990 : 0,
+    last_order_at: at(-i - 1, 12), last_paid_at: consumed ? at(-i - 1, 12, 5) : null,
+  }
+})
+
+const affiliateLedger: LedgerRow[] = ([
+  'withdraw_payout', 'commission_credit', 'admin_deduct', 'admin_add', 'transfer_to_balance', 'commission_credit', 'withdraw_payout',
+] as const).map((type, i) => {
+  const withdrawal = type === 'withdraw_payout'
+  const credit = type === 'commission_credit'
+  const transfer = type === 'transfer_to_balance'
+  const amount = [-5000, 990, -1800, 5000, -2200, 990, -10000][i]
+  const before = [30000, 1200, 29000, 24000, 26200, 25210, 35210][i]
+  return {
+    id: 501 - i, user_id: 3711, user_email: USERS[0].email, type, balance_account: i === 1 ? 'balance' : 'commission_balance',
+    source: credit ? 'cron_commission' : transfer ? 'user_transfer' : 'admin_user_update',
+    amount, abs_amount: Math.abs(amount), direction: amount < 0 ? 'out' : 'in', before_balance: before, after_balance: before + amount,
+    admin_id: credit || transfer ? null : 1, admin_email: credit || transfer ? null : 'admin@example.com',
+    ticket_id: withdrawal ? 8014 : null, ticket_status: withdrawal ? 0 : null,
+    order_id: credit ? affiliateOrders[0].order_id : null, trade_no: credit ? affiliateOrders[0].trade_no : null,
+    related_user_id: credit ? 1255 : null, related_user_email: credit ? USERS[2].email : null, distribution_level: credit ? 1 : null,
+    withdraw_method: withdrawal ? 'USDT' : null, withdraw_account: withdrawal ? 'TQn9Y2kh7395ZqtxfsLPwAgwR1r6KcbLSE' : null,
+    withdraw_account_masked: withdrawal ? 'TQn9****bLSE' : null,
+    user_note: withdrawal ? '提现已分批打款，请查收。' : (i === 2 ? '人工核账调整' : null),
+    admin_note: withdrawal ? '已核对收款账号。付款流水 202611290001，余款等待下一次打款。' : null,
+    idempotency_key: credit || transfer ? null : '550e8400-e29b-41d4-a716-44665544000' + i,
+    created_at: nowTs() - 1800 - i * DAY,
+  }
+})
+
+const withdrawCandidates: WithdrawCandidate[] = [
+  { ticket_id: 8013, subject: '[提现申请] 本工单由系统发出', status: 0, source: 'structured', withdraw_method: '支付宝', withdraw_account: '13812345678', withdraw_account_masked: '138****5678', requested_amount: 20000, balance_snapshot: 25000, settled_payout_count: 0, settled_payout_amount: 0, candidate_state: 'pending', created_at: nowTs() - 1200 },
+  { ticket_id: 8014, subject: '[提现申请] USDT 分批打款', status: 0, source: 'structured', withdraw_method: 'USDT', withdraw_account: 'TQn9Y2kh7395ZqtxfsLPwAgwR1r6KcbLSE', withdraw_account_masked: 'TQn9****bLSE', requested_amount: 30000, balance_snapshot: 30000, settled_payout_count: 2, settled_payout_amount: 15000, candidate_state: 'partially_settled', created_at: nowTs() - DAY },
+  { ticket_id: 8015, subject: '[提现申请] 历史工单', status: 0, source: 'legacy_ticket_heuristic', withdraw_method: null, withdraw_account: null, withdraw_account_masked: null, requested_amount: null, balance_snapshot: null, settled_payout_count: 0, settled_payout_amount: 0, candidate_state: 'pending', created_at: nowTs() - 2 * DAY },
+]
+
+function affiliatePage<T, S, M extends object>(rows: T[], summary: S, meta: M, q: URLSearchParams) {
+  const { data: items, ...pagination } = paginate(rows, Number(q.get('current') ?? 1), Number(q.get('pageSize') ?? 20))
+  return { items, pagination, summary, meta: { ...affiliateMeta, ...meta } }
+}
+
+function inAffiliateRange(timestamp: number, q: URLSearchParams) {
+  return timestamp >= Number(q.get('start_at') ?? 0) && timestamp <= Number(q.get('end_at') ?? Infinity)
+}
+
+function filteredInvites(q: URLSearchParams) {
+  const user = Number(q.get('user_id'))
+  const inviter = Number(q.get('invite_user_id'))
+  const attribution = q.get('attribution_source')
+  const code = q.get('invite_code')
+  const hasOrder = q.get('has_order')
+  const rows = affiliateInvites.filter((row) =>
+    (!user || row.user_id === user) && (!inviter || row.invite_user_id === inviter) &&
+    (user || attribution === 'unassigned' || row.invite_user_id !== null) &&
+    (!attribution || attribution === 'all' || attribution === row.attribution_source) &&
+    (!code || code === row.register_invite_code) &&
+    (!hasOrder || hasOrder === 'all' || row.has_consumed === (hasOrder === 'yes')) && inAffiliateRange(row.registered_at, q),
+  )
+  const consumed = rows.filter((row) => row.has_consumed).length
+  return affiliatePage(rows, {
+    total_invitees: rows.length, consumed_invitees: consumed, unconsumed_invitees: rows.length - consumed,
+    total_paid_orders: rows.reduce((sum, row) => sum + row.paid_order_count, 0),
+    total_consumed_amount: rows.reduce((sum, row) => sum + row.consumed_amount, 0),
+    total_pending_commission: rows.reduce((sum, row) => sum + row.pending_commission, 0),
+    total_earned_commission: rows.reduce((sum, row) => sum + row.earned_commission, 0),
+  }, {}, q)
+}
+
+function filteredOrders(q: URLSearchParams) {
+  const user = Number(q.get('user_id'))
+  const inviter = Number(q.get('invite_user_id'))
+  const status = q.get('order_status')
+  const state = q.get('commission_state')
+  const rows = affiliateOrders.filter((row) =>
+    (!user || row.user_id === user) &&
+    (!inviter || row.invite_user_id === inviter || row.commission_logs.some((log) => log.invite_user_id === inviter)) &&
+    (q.get('only_invited') !== '0' || user) && row.trade_no.startsWith(q.get('trade_no') ?? '') &&
+    (status === null || row.order_status === Number(status)) && (!state || state === 'all' || row.commission_state === state) &&
+    inAffiliateRange(row.created_at, q),
+  )
+  const commission = (state: CommissionState) => rows.filter((row) => row.commission_state === state)
+    .reduce((sum, row) => sum + (!inviter ? row.order_commission_balance : row.invite_user_id === inviter ? Math.round(row.order_commission_balance * 0.5) : 0), 0)
+  const summary: OrderSummary = {
+    scope: inviter ? 'inviter' : 'global', order_count: rows.length, paid_order_count: rows.filter((row) => row.paid_at).length,
+    total_paid_amount: rows.reduce((sum, row) => sum + row.paid_amount, 0),
+    pending_commission_total: commission('pending_confirm'), paying_commission_total: commission('paying'),
+    confirmed_commission_total: rows.flatMap((row) => row.commission_logs).filter((log) => !inviter || log.invite_user_id === inviter).reduce((sum, log) => sum + log.get_amount, 0),
+  }
+  return affiliatePage(rows, summary, {}, q)
+}
+
+const ledgerCategories: Record<string, LedgerType[]> = {
+  withdrawals: ['withdraw_payout'],
+  deductions: ['withdraw_payout', 'admin_deduct', 'transfer_to_balance'],
+  admin_ops: ['withdraw_payout', 'admin_deduct', 'admin_add'],
+  credits: ['commission_credit'],
+}
+
+function filteredLedger(q: URLSearchParams) {
+  const user = Number(q.get('user_id'))
+  const admin = Number(q.get('admin_id'))
+  const ticket = Number(q.get('ticket_id'))
+  const type = q.get('type')
+  const category = ledgerCategories[q.get('category') ?? '']
+  const account = q.get('balance_account')
+  const method = q.get('withdraw_method')
+  const keyword = q.get('keyword')?.toLowerCase()
+  const rows = affiliateLedger.filter((row) =>
+    (!user || user === row.user_id) && (!admin || admin === row.admin_id) && (!ticket || ticket === row.ticket_id) &&
+    (type ? type === row.type : !category || category.includes(row.type)) &&
+    (!account || account === 'all' || account === row.balance_account) && (!method || method === row.withdraw_method) &&
+    (!keyword || [row.user_note, row.admin_note, row.trade_no, row.withdraw_method].some((v) => v?.toLowerCase().includes(keyword))) &&
+    inAffiliateRange(row.created_at, q),
+  )
+  const byType = (value: LedgerType) => rows.filter((row) => row.type === value)
+  const sum = (items: LedgerRow[]) => items.reduce((total, row) => total + row.abs_amount, 0)
+  const payout = byType('withdraw_payout'), deduct = byType('admin_deduct'), add = byType('admin_add'), transfer = byType('transfer_to_balance'), credit = byType('commission_credit')
+  const direct = credit.filter((row) => row.balance_account === 'balance')
+  return affiliatePage(rows, {
+    total_count: rows.length,
+    withdraw_payout_count: payout.length, withdraw_payout_amount: sum(payout),
+    admin_deduct_count: deduct.length, admin_deduct_amount: sum(deduct), admin_add_count: add.length, admin_add_amount: sum(add),
+    transfer_out_count: transfer.length, transfer_out_amount: sum(transfer), commission_credit_count: credit.length, commission_credit_amount: sum(credit),
+    commission_credit_to_commission_count: credit.length - direct.length, commission_credit_to_commission_amount: sum(credit) - sum(direct),
+    commission_credit_to_balance_count: direct.length, commission_credit_to_balance_amount: sum(direct),
+  }, { withdraw_methods: withdrawMethods }, q)
+}
+
+function commissionContext(user: MockUser, ticketId: number): CommissionContext {
+  const balance = commissionBalances.get(user.id) ?? 0
+  const candidates = user.id === 3711 ? withdrawCandidates : []
+  const focused = candidates.find((ticket) => ticket.ticket_id === ticketId)
+  return {
+    user: { id: user.id, email: user.email, commission_balance: balance, commission_balance_yuan: balance / 100, invite_user_id: null, invite_user_email: null },
+    site_config: { ...affiliateMeta, withdraw_close: false, withdraw_methods: withdrawMethods, withdraw_limit_yuan: 200, withdraw_limit_cents: 20000 },
+    focused_ticket: focused ? { ...focused, is_withdraw_ticket: true } : null,
+    withdraw_tickets: candidates,
+    recent_ledger: affiliateLedger.filter((row) => row.user_id === user.id && row.balance_account === 'commission_balance').slice(0, 5)
+      .map(({ id, type, balance_account, amount, before_balance, after_balance, ticket_id, withdraw_method, withdraw_account_masked, user_note, admin_note, admin_email, created_at }) => ({
+        id, type, balance_account, amount, before_balance, after_balance, ticket_id, withdraw_method, withdraw_account_masked, user_note, admin_note, admin_email, created_at,
+      })),
+  }
+}
+
+function updateMockCommission(body: Json, res: ServerResponse) {
+  const target = body.commission_target_balance_cents
+  if (typeof target !== 'number') return ok(res, true)
+  const id = Number(body.id)
+  const expected = Number(body.commission_expected_balance_cents)
+  const current = commissionBalances.get(id) ?? 0
+  const key = String(body.commission_idempotency_key ?? '')
+  const signature = JSON.stringify(Object.entries(body).sort(([a], [b]) => a.localeCompare(b)))
+  const previous = recordedCommissionWrites.get(key)
+  if (previous) {
+    if (previous === signature) return ok(res, true)
+    return send(res, 409, { status: 'fail', message: '该幂等请求标识已被其他操作占用，请刷新页面后重试', data: { conflict_code: 'idempotency_key_conflict' }, error: null })
+  }
+  if (expected === 99999 || expected !== current) {
+    const latest = current === 99999 ? 87500 : current
+    commissionBalances.set(id, latest)
+    return send(res, 409, {
+      status: 'fail', message: '该用户佣金余额已发生变化，请刷新确认最新余额后再提交',
+      data: { conflict_code: 'commission_balance_changed', expected_commission_balance: expected, current_commission_balance: latest, current_commission_balance_yuan: latest / 100 },
+      error: null,
+    })
+  }
+  commissionBalances.set(id, target)
+  if (key) recordedCommissionWrites.set(key, signature)
+  return ok(res, true)
+}
+
 function dateKey(ts: number) {
   const d = new Date(ts * 1000)
   const p = (n: number) => String(n).padStart(2, '0')
@@ -1142,6 +1373,18 @@ async function handle(path: string, q: URLSearchParams, req: IncomingMessage, re
       return ok(res, PLANS.map(planRow))
     case '/ticket/fetch':
       return fetchMockTicket(q, res)
+    case '/affiliate/invites':
+      return legacy ? notFound(res) : ok(res, filteredInvites(q))
+    case '/affiliate/orders':
+      return legacy ? notFound(res) : ok(res, filteredOrders(q))
+    case '/affiliate/ledger':
+      return legacy ? notFound(res) : ok(res, filteredLedger(q))
+    case '/user/commission/context': {
+      if (legacy) return notFound(res)
+      const user = userById(Number(q.get('user_id')))
+      if (!user) return send(res, 400, { status: 'fail', message: '用户不存在', data: null, error: null })
+      return ok(res, commissionContext(user, Number(q.get('ticket_id'))))
+    }
     case '/user/fetch': {
       let rows = USERS
       for (const f of bracketFilters(q)) {
@@ -1154,7 +1397,7 @@ async function handle(path: string, q: URLSearchParams, req: IncomingMessage, re
     case '/user/update':
       lastWrites.update = body
       console.log('[dev-mock] user/update', JSON.stringify(body))
-      return ok(res, true)
+      return updateMockCommission(body, res)
     case '/user/loginLog/fetch':
       return send(res, 200, paginate([], 1, 20))
     case '/user/trafficCycle/fetch':

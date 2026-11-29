@@ -2,9 +2,11 @@
 
 namespace App\Http\Controllers\V2\Admin;
 
+use App\Exceptions\ApiException;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Admin\OrderAssign;
 use App\Http\Requests\Admin\OrderUpdate;
+use App\Models\CommissionLog;
 use App\Models\Order;
 use App\Models\Plan;
 use App\Models\User;
@@ -192,14 +194,31 @@ class OrderController extends Controller
             'commission_status'
         ]);
 
-        $order = Order::where('trade_no', $request->input('trade_no'))
-            ->first();
-        if (!$order) {
-            return $this->fail([400202, '订单不存在']);
-        }
-
         try {
-            $order->update($params);
+            DB::transaction(function () use ($request, $params) {
+                $order = Order::where('trade_no', $request->input('trade_no'))->lockForUpdate()->first();
+                if (!$order) {
+                    throw new ApiException('订单不存在', 400202);
+                }
+
+                if (isset($params['commission_status'])) {
+                    $status = (int) $params['commission_status'];
+                    if (in_array($status, [0, 1], true)
+                        && CommissionLog::where('trade_no', $order->trade_no)->where('get_amount', '>', 0)->exists()) {
+                        throw new ApiException('该订单已完成返佣入账，不可重置为待确认或发放中', 422);
+                    }
+                    if ($status === 1 && (in_array((int) $order->status, [Order::STATUS_PENDING, Order::STATUS_CANCELLED], true)
+                        || (int) $order->commission_balance <= 0 || !$order->invite_user_id)) {
+                        throw new ApiException('未支付、已取消或无返佣资格的订单不可置为发放中', 422);
+                    }
+                }
+
+                if (!$order->update($params)) {
+                    throw new \RuntimeException('Failed to update order');
+                }
+            });
+        } catch (ApiException $e) {
+            return $this->fail([$e->getCode(), $e->getMessage()]);
         } catch (\Exception $e) {
             Log::error($e);
             return $this->fail([500, '更新失败']);

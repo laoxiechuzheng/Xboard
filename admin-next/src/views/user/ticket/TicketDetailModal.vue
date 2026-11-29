@@ -20,11 +20,13 @@ const emit = defineEmits<{ 'update:show': [boolean]; changed: [] }>()
 const close = () => emit('update:show', false)
 
 const userEditShow = ref(false)
+const editTicketId = ref<number | null>(null)
 const trafficShow = ref(false)
 const focusUser = ref<TicketUser | null>(null)
 
-function openUserInfo(u: TicketUser) {
+function openUserInfo(u: TicketUser, ticketId: number) {
   focusUser.value = u
+  editTicketId.value = ticketId
   userEditShow.value = true
 }
 function openTraffic(u: TicketUser) {
@@ -69,7 +71,7 @@ function openTraffic(u: TicketUser) {
   </n-modal>
 
   <!-- Saved user changes (e.g. email) show up in the list now and in the detail on the next 5 s poll. -->
-  <user-edit-drawer v-model:show="userEditShow" :user-id="focusUser?.id ?? null" @saved="emit('changed')" />
+  <user-edit-drawer v-model:show="userEditShow" :user-id="focusUser?.id ?? null" :ticket-id="editTicketId" @saved="emit('changed')" />
   <traffic-record-dialog v-model:show="trafficShow" :user-id="focusUser?.id ?? null" :email="focusUser?.email ?? ''" />
 </template>
 

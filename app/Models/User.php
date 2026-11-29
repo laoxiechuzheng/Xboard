@@ -21,6 +21,9 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property string $token 邀请码
  * @property string $uuid
  * @property int|null $invite_user_id 邀请人
+ * @property int|null $register_invite_user_id 注册时的邀请人
+ * @property int|null $register_invite_code_id 注册时使用的邀请码 ID
+ * @property string|null $register_invite_code 注册时使用的邀请码
  * @property int|null $plan_id 订阅ID
  * @property int|null $group_id 权限组ID
  * @property int|null $transfer_enable 流量(KB)
@@ -49,6 +52,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property bool $commission_auto_check 是否自动计算佣金
  *
  * @property-read User|null $invite_user 邀请人信息
+ * @property-read User|null $register_invite_user 注册时的邀请人信息
  * @property-read \App\Models\Plan|null $plan 用户订阅计划
  * @property-read ServerGroup|null $group 权限组
  * @property-read \Illuminate\Database\Eloquent\Collection<int, InviteCode> $codes 邀请码列表
@@ -114,6 +118,11 @@ class User extends Authenticatable
     public function invite_user(): BelongsTo
     {
         return $this->belongsTo(self::class, 'invite_user_id', 'id');
+    }
+
+    public function register_invite_user(): BelongsTo
+    {
+        return $this->belongsTo(self::class, 'register_invite_user_id');
     }
 
     /**

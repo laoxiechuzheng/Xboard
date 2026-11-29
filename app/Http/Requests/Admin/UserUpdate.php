@@ -7,6 +7,18 @@ use Illuminate\Foundation\Http\FormRequest;
 
 class UserUpdate extends FormRequest
 {
+    public const COMMISSION_FIELDS = [
+        'commission_target_balance_cents',
+        'commission_expected_balance_cents',
+        'commission_change_type',
+        'commission_ticket_id',
+        'commission_withdraw_method',
+        'commission_withdraw_account',
+        'commission_user_note',
+        'commission_admin_note',
+        'commission_idempotency_key',
+    ];
+
     /**
      * Get the validation rules that apply to the request.
      *
@@ -31,6 +43,15 @@ class UserUpdate extends FormRequest
             'balance' => 'numeric',
             'commission_type' => 'integer',
             'commission_balance' => 'numeric',
+            'commission_target_balance_cents' => 'nullable|integer|min:0|max:2147483647',
+            'commission_expected_balance_cents' => 'nullable|integer|min:0|max:2147483647',
+            'commission_change_type' => 'nullable|string|in:withdraw_payout,admin_deduct,admin_add',
+            'commission_ticket_id' => 'nullable|integer|min:1',
+            'commission_withdraw_method' => 'nullable|string|max:64',
+            'commission_withdraw_account' => 'nullable|string|max:255',
+            'commission_user_note' => 'nullable|string|max:255',
+            'commission_admin_note' => 'nullable|string|max:500',
+            'commission_idempotency_key' => 'nullable|string|max:128',
             'remarks' => 'nullable',
             'speed_limit' => 'nullable|integer',
             'device_limit' => 'nullable|integer',
@@ -67,8 +88,8 @@ class UserUpdate extends FormRequest
             'discount.max' => '专属折扣比例最大为100',
             'u.integer' => '上行流量格式不正确',
             'd.integer' => '下行流量格式不正确',
-            'balance.integer' => '余额格式不正确',
-            'commission_balance.integer' => '佣金格式不正确',
+            'balance.numeric' => '余额格式不正确',
+            'commission_balance.numeric' => '佣金格式不正确',
             'password.min' => '密码长度最小8位',
             'speed_limit.integer' => '限速格式不正确',
             'device_limit.integer' => '设备数量格式不正确',

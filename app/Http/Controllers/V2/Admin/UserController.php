@@ -3,20 +3,23 @@
 namespace App\Http\Controllers\V2\Admin;
 
 use App\Exceptions\ApiException;
+use App\Exceptions\CommissionConflictException;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Admin\UserGenerate;
 use App\Http\Requests\Admin\UserSendMail;
 use App\Http\Requests\Admin\UserUpdate;
 use App\Jobs\NodeGroupSyncJob;
 use App\Jobs\SendEmailJob;
+use App\Models\CommissionLedger;
+use App\Models\CommissionWithdrawRequest;
 use App\Models\Plan;
 use App\Models\TrafficCycle;
 use App\Models\User;
 use App\Models\UserLoginLog;
 use App\Services\AuthService;
+use App\Services\CommissionLedgerService;
 use App\Services\NodeSyncService;
 use App\Services\Plugin\HookManager;
-use App\Services\TrafficCycleService;
 use App\Services\UserService;
 use App\Traits\QueryOperators;
 use App\Utils\Helper;
@@ -31,6 +34,8 @@ use Illuminate\Support\Facades\Log;
 class UserController extends Controller
 {
     use QueryOperators;
+
+    private const FINANCIAL_HISTORY_PREVENTS_DELETION = '该用户存在佣金或提现财务记录，禁止物理删除，请改为封禁账号';
 
     public function resetSecret(Request $request)
     {
@@ -254,19 +259,30 @@ class UserController extends Controller
             'cycle_note_set' => $request->exists('cycle_note'),
         ];
         unset($params['cycle_mode'], $params['cycle_quota_scope'], $params['cycle_ends_at'], $params['cycle_note']);
+        $commissionFields = array_flip(UserUpdate::COMMISSION_FIELDS);
+        $commissionOptions = array_intersect_key($params, $commissionFields);
+        $params = array_diff_key($params, $commissionFields);
+
+        $key = trim($commissionOptions['commission_idempotency_key'] ?? '');
+        $target = $commissionOptions['commission_target_balance_cents'] ?? null;
+        if ($key !== '' && $target === null && !array_key_exists('commission_balance', $params) && !isset($commissionOptions['commission_change_type'])) {
+            return $this->fail([422, '未修改佣金余额时不可传入佣金幂等键']);
+        }
+        if (array_key_exists('commission_idempotency_key', $commissionOptions)) {
+            $commissionOptions['commission_idempotency_key'] = $key === '' ? null : $key;
+        }
 
         $user = User::find($request->input('id'));
         if (!$user) {
             return $this->fail([400202, '用户不存在']);
         }
-        if (isset($params['email'])) {
-            if (User::byEmail($params['email'])->first() && $user->email !== $params['email']) {
-                return $this->fail([400201, '邮箱已被使用']);
-            }
+        if (isset($params['email']) && User::byEmail($params['email'])->whereKeyNot($user->id)->exists()) {
+            return $this->fail([400201, '邮箱已被使用']);
         }
         // 处理密码
-        if (isset($params['password'])) {
-            $params['password'] = password_hash($params['password'], PASSWORD_DEFAULT);
+        $rawPassword = $params['password'] ?? null;
+        if ($rawPassword !== null) {
+            $params['password'] = password_hash($rawPassword, PASSWORD_DEFAULT);
             $params['password_algo'] = NULL;
         } else {
             unset($params['password']);
@@ -286,39 +302,44 @@ class UserController extends Controller
             $params['invite_user_id'] = null;
         }
 
-        if (isset($params['banned']) && (int) $params['banned'] === 1) {
-            $authService = new AuthService($user);
-            $authService->removeAllSessions();
-        }
-        if (isset($params['balance'])) {
-            $params['balance'] = $params['balance'] * 100;
-        }
-        if (isset($params['commission_balance'])) {
-            $params['commission_balance'] = $params['commission_balance'] * 100;
-        }
-
-        $params = HookManager::filter('admin.user.update.params', $params, $request, $user);
-
-        HookManager::call('admin.user.update.before', [
-            'user' => $user,
-            'params' => $params,
-            'request' => $request,
-        ]);
-
         try {
-            app(TrafficCycleService::class)->adminUpdate($user, $params, $cycleOptions, $request->user()?->id);
+            if ($target !== null) {
+                $target = (int) $target;
+                if (isset($params['commission_balance']) && $target !== CommissionLedgerService::yuanToCents($params['commission_balance'])) {
+                    throw new ApiException('佣金余额（元）与整分目标不一致', 422);
+                }
+                $params['commission_balance'] = $target;
+            } elseif (isset($params['commission_balance'])) {
+                $params['commission_balance'] = CommissionLedgerService::yuanToCents($params['commission_balance'], true);
+            }
+            if (isset($params['balance'])) {
+                $params['balance'] = CommissionLedgerService::yuanToCents($params['balance'], true);
+            }
+
+            $params = HookManager::filter('admin.user.update.params', $params, $request, $user);
+
+            HookManager::call('admin.user.update.before', ['user' => $user, 'params' => $params, 'request' => $request]);
+
+            $result = app(CommissionLedgerService::class)->applyAdminUserUpdate(
+                $user, $params, $cycleOptions, $commissionOptions, $request->user()?->id, $rawPassword,
+            );
+        } catch (CommissionConflictException $e) {
+            return $this->fail([409, $e->getMessage()], $e->payload());
         } catch (ApiException $e) {
-            return $this->fail([422, $e->getMessage()]);
+            return $this->fail([$e->getCode() ?: 422, $e->getMessage()]);
         } catch (\Exception $e) {
-            Log::error($e);
+            // Query exceptions can interpolate sensitive withdrawal account bindings.
+            Log::error('Admin user update failed', ['user_id' => $user->id, 'exception' => $e::class, 'code' => $e->getCode()]);
             return $this->fail([500, '保存失败']);
         }
 
-        HookManager::call('admin.user.update.after', [
-            'user' => $user->refresh(),
-            'params' => $params,
-            'request' => $request,
-        ]);
+        if (!$result['idempotent_replay']) {
+            $user = $result['user'];
+            if (isset($params['banned']) && (int) $params['banned'] === 1) {
+                (new AuthService($user))->removeAllSessions();
+            }
+            HookManager::call('admin.user.update.after', ['user' => $user->refresh(), 'params' => $params, 'request' => $request]);
+        }
 
         return $this->success(true);
     }
@@ -751,22 +772,39 @@ class UserController extends Controller
             'id.exists' => '用户不存在'
         ]);
         $user = User::find($request->input('id'));
+        if (!$user) {
+            return $this->fail([400202, '用户不存在']);
+        }
+        if ($this->hasCommissionHistory($user->id)) {
+            return $this->fail([422, self::FINANCIAL_HISTORY_PREVENTS_DELETION]);
+        }
         HookManager::call('admin.user.destroy.before', [
             'user' => $user,
             'request' => $request,
         ]);
 
         try {
-            DB::beginTransaction();
-            $user->orders()->delete();
-            $user->codes()->delete();
-            $user->stat()->delete();
-            $user->tickets()->delete();
-            UserLoginLog::where('user_id', $user->id)->delete();
-            // MySQL 5.7 can reuse the highest user id after a restart; never leave an open cycle behind
-            TrafficCycle::where('user_id', $user->id)->delete();
-            $user->delete();
-            DB::commit();
+            $user = DB::transaction(function () use ($request) {
+                $lockedUser = User::whereKey($request->integer('id'))->lockForUpdate()->first();
+                if (!$lockedUser) {
+                    throw new ApiException('用户不存在', 400202);
+                }
+                if ($this->hasCommissionHistory($lockedUser->id)) {
+                    throw new ApiException(self::FINANCIAL_HISTORY_PREVENTS_DELETION, 422);
+                }
+
+                $lockedUser->orders()->delete();
+                $lockedUser->codes()->delete();
+                $lockedUser->stat()->delete();
+                $lockedUser->tickets()->delete();
+                UserLoginLog::where('user_id', $lockedUser->id)->delete();
+                // MySQL 5.7 can reuse the highest user id after a restart; never leave an open cycle behind.
+                TrafficCycle::where('user_id', $lockedUser->id)->delete();
+                if (!$lockedUser->delete()) {
+                    throw new \RuntimeException('Failed to delete user');
+                }
+                return $lockedUser;
+            });
 
             HookManager::call('admin.user.destroy.after', [
                 'user' => $user,
@@ -774,10 +812,17 @@ class UserController extends Controller
             ]);
 
             return $this->success(true);
+        } catch (ApiException $e) {
+            return $this->fail([$e->getCode(), $e->getMessage()]);
         } catch (\Exception $e) {
-            DB::rollBack();
             Log::error($e);
             return $this->fail([500, '删除失败']);
         }
+    }
+
+    private function hasCommissionHistory(int $userId): bool
+    {
+        return CommissionLedger::where('user_id', $userId)->exists()
+            || CommissionWithdrawRequest::where('user_id', $userId)->exists();
     }
 }

@@ -14,8 +14,9 @@ class TicketWithdraw  extends FormRequest
     public function rules()
     {
         return [
-            'withdraw_method' => 'required',
-            'withdraw_account' => 'required'
+            'withdraw_method' => 'required|string|max:64',
+            'withdraw_account' => 'required|string|max:255',
+            'withdraw_amount' => 'nullable|integer|min:1|max:2147483647',
         ];
     }
 

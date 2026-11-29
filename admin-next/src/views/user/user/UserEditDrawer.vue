@@ -4,7 +4,7 @@
 // Always reloads the row by id on open (ticket rows lack `invite_user`), submits only changed
 // fields, and always includes `invite_user_email` so the backend never clears it (spec R-1).
 // Changing plan / quota / expiry / usage shows the 周期影响 section; its cycle_* params are sent only then.
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import {
   NDrawer,
   NDrawerContent,
@@ -25,7 +25,9 @@ import {
   type FormInst,
   type FormRules,
   type FormItemRule,
+  type InputNumberInst,
 } from 'naive-ui'
+import { fetchCommissionContext, type CommissionContext } from '@/api/affiliate'
 import { fetchPlanOptions, type PlanBrief } from '@/api/common'
 import {
   fetchUserRow,
@@ -42,9 +44,13 @@ import { authState } from '@/stores/auth'
 import { confirm, message } from '@/utils/discrete'
 import CycleImpact from '../traffic-cycle/CycleImpact.vue'
 import { COMMISSION_TYPE_OPTIONS, truthy } from './helpers'
+import { fmtCents, signedCents } from '@/views/finance/affiliate/money'
+import CommissionChangePanel from './commission/CommissionChangePanel.vue'
+import { deriveMode, invalidMessages, type ContextState } from './commission/commissionForm'
 
-const props = withDefaults(defineProps<{ show: boolean; userId: number | null; user?: UserRow | null }>(), {
+const props = withDefaults(defineProps<{ show: boolean; userId: number | null; user?: UserRow | null; ticketId?: number | null }>(), {
   user: null,
+  ticketId: null,
 })
 const emit = defineEmits<{ 'update:show': [boolean]; saved: [] }>()
 
@@ -79,6 +85,28 @@ interface EditForm {
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
 const formRef = ref<FormInst | null>(null)
+const amountRef = ref<InputNumberInst | null>(null)
+const panelRef = ref<InstanceType<typeof CommissionChangePanel> | null>(null)
+const ctxState = ref<ContextState>('idle')
+const ctx = ref<CommissionContext | null>(null)
+const ctxError = ref('')
+const baselineCents = computed(() => ctx.value?.user.commission_balance ?? null)
+const commissionMode = computed(() => deriveMode(baselineCents.value, form.commission_balance))
+const commissionDelta = computed(() => Math.round((form.commission_balance ?? 0) * 100) - (baselineCents.value ?? 0))
+const commissionFeedback = computed<{ text?: string; status?: 'warning' | 'success' | 'error' }>(() => {
+  if (ctxState.value === 'loading') return { text: '正在载入最新佣金余额…' }
+  if (ctxState.value === 'error') return { text: '佣金上下文载入失败，暂不可修改佣金', status: 'warning' }
+  const mode = commissionMode.value
+  if (mode === 'none') return {}
+  if (mode === 'deduct' || mode === 'add') return { text: '较原值 ' + signedCents(commissionDelta.value), status: mode === 'deduct' ? 'warning' : 'success' }
+  return { text: invalidMessages[mode], status: 'error' }
+})
+const submitLabel = computed(() => {
+  const mode = commissionMode.value
+  if (mode !== 'deduct' && mode !== 'add') return '提交'
+  if (appState.isMobile) return '保存并登记'
+  return '保存并登记' + (mode === 'deduct' ? '扣除 ' : '增加 ') + signedCents(commissionDelta.value)
+})
 const row = ref<UserRow | null>(null)
 const loading = ref(false)
 const saving = ref(false)
@@ -144,14 +172,52 @@ function formFromRow(r: UserRow): EditForm {
 function applyRow(r: UserRow) {
   row.value = r
   const f = formFromRow(r)
+  if (baselineCents.value !== null) f.commission_balance = baselineCents.value / 100
   initial = { ...f }
   Object.assign(form, f)
 }
 
 let openSeq = 0
+let contextRequest: AbortController | null = null
+
+function resetContext() {
+  contextRequest?.abort()
+  contextRequest = null
+  ctx.value = null
+  ctxState.value = 'idle'
+  ctxError.value = ''
+  panelRef.value?.reset()
+}
+
+async function reloadContext({ resetAmount }: { resetAmount: boolean }) {
+  const userId = props.userId ?? props.user?.id
+  if (!userId) return
+  const my = openSeq
+  const ticketId = props.ticketId
+  contextRequest?.abort()
+  const controller = new AbortController()
+  contextRequest = controller
+  ctxState.value = 'loading'
+  ctxError.value = ''
+  try {
+    const data = await fetchCommissionContext({ user_id: userId, ticket_id: ticketId }, { silent: true, signal: controller.signal })
+    if (my !== openSeq || controller.signal.aborted) return
+    if (data?.user?.id !== userId || !Number.isSafeInteger(data.user.commission_balance)) throw new Error('佣金余额响应异常')
+    ctx.value = data
+    if (resetAmount) form.commission_balance = initial.commission_balance = data.user.commission_balance / 100
+    ctxState.value = 'ready'
+  } catch (error) {
+    if (my !== openSeq || controller.signal.aborted) return
+    ctxError.value = error instanceof Error ? error.message : '请求失败'
+    ctxState.value = 'error'
+  } finally {
+    if (contextRequest === controller) contextRequest = null
+  }
+}
 
 async function open() {
   const my = ++openSeq
+  resetContext()
   formRef.value?.restoreValidation()
   if (props.user) applyRow(props.user)
   else {
@@ -161,6 +227,7 @@ async function open() {
   const id = props.userId ?? props.user?.id
   if (!id) return
   loading.value = true
+  void reloadContext({ resetAmount: true })
   try {
     const [fresh, planList] = await Promise.all([
       fetchUserRow(id),
@@ -182,12 +249,21 @@ async function open() {
 }
 
 watch(
-  () => [props.show, props.userId ?? props.user?.id] as const,
+  () => [props.show, props.userId ?? props.user?.id, props.ticketId] as const,
   ([v]) => {
     if (v) void open()
+    else {
+      ++openSeq
+      loading.value = false
+      resetContext()
+    }
   },
   { immediate: true },
 )
+onBeforeUnmount(() => {
+  ++openSeq
+  resetContext()
+})
 
 function close() {
   emit('update:show', false)
@@ -288,8 +364,6 @@ function buildPayload(): UserUpdatePayload {
   if (form.password) p.password = form.password
   // Required numbers are validated non-null; null is never turned into 0 here.
   if (changed('balance') && form.balance !== null) p.balance = Math.round(form.balance * 100) / 100
-  if (changed('commission_balance') && form.commission_balance !== null)
-    p.commission_balance = Math.round(form.commission_balance * 100) / 100
   if (changed('u') && form.u !== null) p.u = Math.round(form.u * GB)
   if (changed('d') && form.d !== null) p.d = Math.round(form.d * GB)
   if (changed('transfer_enable') && form.transfer_enable !== null)
@@ -314,15 +388,18 @@ function buildPayload(): UserUpdatePayload {
 }
 
 async function submit() {
-  if (!row.value) return
+  if (!row.value || saving.value || loading.value) return
+  const my = openSeq
   try {
     await formRef.value?.validate()
   } catch {
     return
   }
+  if (my !== openSeq || saving.value) return
   const payload = buildPayload()
   const keys = Object.keys(payload).filter((k) => k !== 'id' && k !== 'invite_user_email' && !k.startsWith('cycle_'))
-  if (!keys.length && !inviterChanged.value) {
+  const mode = commissionMode.value
+  if (!keys.length && !inviterChanged.value && mode === 'none') {
     message.info('没有需要保存的修改')
     return
   }
@@ -331,12 +408,22 @@ async function submit() {
     message.error(`周期影响：${cycleBlocker}`)
     return
   }
+  const commissionBlocker = panelRef.value?.blocker()
+  if (commissionBlocker) {
+    message.warning(commissionBlocker)
+    return
+  }
+  const hasCommission = mode === 'deduct' || mode === 'add'
+  const amount = fmtCents(Math.abs(commissionDelta.value))
+  if (hasCommission) Object.assign(payload, panelRef.value?.params())
 
   saving.value = true
+  let updating = false
   try {
     // Verify the new inviter exists, otherwise the backend silently clears the relation.
     if (inviterChanged.value && payload.invite_user_email) {
       const inviter = await findUserByEmail(payload.invite_user_email)
+      if (my !== openSeq) return
       if (!inviter) {
         message.error('邀请人邮箱不存在，请检查后再保存')
         return
@@ -356,14 +443,24 @@ async function submit() {
         positiveText: '仍然保存',
         type: 'error',
       })
-      if (!ok) return
+      if (!ok || my !== openSeq) return
     }
-    await updateUser(payload)
-    message.success('修改成功')
+    updating = true
+    await updateUser(payload, hasCommission ? { silent: true } : {})
+    if (my !== openSeq) return
+    if (mode === 'deduct') message.success('已保存：扣除 ' + amount + ' 已记录在案，用户可在前台查询')
+    else if (mode === 'add') message.success('已保存：增加 ' + amount + ' 已记录在案')
+    else message.success('修改成功')
+    if (payload.commission_ticket_id) {
+      const selected = [ctx.value?.focused_ticket, ...(ctx.value?.withdraw_tickets ?? [])].find((ticket) => ticket?.ticket_id === payload.commission_ticket_id)
+      const label = '关联工单 #' + payload.commission_ticket_id
+      message.info(selected?.status === 1 ? label + ' 仍保持关闭' : label + ' 仍保持开启，如需请回复或关闭工单', { duration: 6000 })
+    }
+    panelRef.value?.reset()
     emit('saved')
     close()
-  } catch {
-    /* toast handled by http client */
+  } catch (error) {
+    if (hasCommission && updating && my === openSeq) panelRef.value?.handleSubmitError(error)
   } finally {
     saving.value = false
   }
@@ -516,9 +613,11 @@ const titleSuffix = computed(() => (row.value ? `#${row.value.id}` : ''))
                 <template #prefix>¥</template>
               </n-input-number>
             </n-form-item-gi>
-            <n-form-item-gi label="佣金余额" path="commission_balance">
+            <n-form-item-gi label="佣金余额" path="commission_balance" :feedback="commissionFeedback.text" :validation-status="commissionFeedback.status">
               <n-input-number
+                ref="amountRef"
                 v-model:value="form.commission_balance"
+                :disabled="ctxState !== 'ready' || saving"
                 :precision="2"
                 :show-button="false"
                 placeholder="请输入佣金余额"
@@ -527,6 +626,22 @@ const titleSuffix = computed(() => (row.value ? `#${row.value.id}` : ''))
                 <template #prefix>¥</template>
               </n-input-number>
             </n-form-item-gi>
+          </n-grid>
+          <commission-change-panel
+            v-if="row"
+            ref="panelRef"
+            :user-id="row.id"
+            :baseline-cents="baselineCents"
+            :current-yuan="form.commission_balance"
+            :ctx="ctx"
+            :ctx-state="ctxState"
+            :ctx-error="ctxError"
+            :focused-ticket-id="ticketId"
+            @set-amount="form.commission_balance = $event"
+            @reload-context="reloadContext"
+            @focus-input="amountRef?.focus()"
+          />
+          <n-grid cols="1 s:2" responsive="screen" :x-gap="12">
             <n-form-item-gi label="佣金类型" path="commission_type">
               <n-select v-model:value="form.commission_type" :options="COMMISSION_TYPE_OPTIONS" />
             </n-form-item-gi>
@@ -590,7 +705,7 @@ const titleSuffix = computed(() => (row.value ? `#${row.value.id}` : ''))
       <template #footer>
         <div class="footer">
           <n-button @click="close">取消</n-button>
-          <n-button type="primary" :loading="saving" :disabled="loading || !row" @click="submit">提交</n-button>
+          <n-button type="primary" :loading="saving" :disabled="loading || !row" @click="submit">{{ submitLabel }}</n-button>
         </div>
       </template>
     </n-drawer-content>

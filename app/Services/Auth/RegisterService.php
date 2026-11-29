@@ -14,6 +14,7 @@ use App\Utils\Dict;
 use App\Utils\Helper;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 
 class RegisterService
 {
@@ -110,23 +111,37 @@ class RegisterService
      */
     public function handleInviteCode(string $inviteCode): int|null
     {
-        $inviteCodeModel = InviteCode::where('code', $inviteCode)
-            ->where('status', InviteCode::STATUS_UNUSED)
-            ->first();
+        return DB::transaction(fn () => $this->resolveInviteCodeForRegister($inviteCode)['invite_user_id']);
+    }
+
+    private function resolveInviteCodeForRegister(string $inviteCode): array
+    {
+        $neverExpire = (bool) (int) admin_setting('invite_never_expire', 0);
+        $query = InviteCode::where('code', $inviteCode)->where('status', InviteCode::STATUS_UNUSED);
+        if (!$neverExpire) {
+            $query->lockForUpdate();
+        }
+        $inviteCodeModel = $query->first();
 
         if (!$inviteCodeModel) {
             if ((int) admin_setting('invite_force', 0)) {
-                throw new ApiException(__('Invalid invitation code'));
+                throw new ApiException(__('Invalid invitation code'), 400);
             }
-            return null;
+            return ['invite_user_id' => null, 'invite_code_id' => null, 'invite_code' => null];
         }
 
-        if (!(int) admin_setting('invite_never_expire', 0)) {
+        if (!$neverExpire) {
             $inviteCodeModel->status = InviteCode::STATUS_USED;
-            $inviteCodeModel->save();
+            if (!$inviteCodeModel->save()) {
+                throw new ApiException(__('Register failed'), 500);
+            }
         }
 
-        return $inviteCodeModel->user_id;
+        return [
+            'invite_user_id' => (int) $inviteCodeModel->user_id,
+            'invite_code_id' => (int) $inviteCodeModel->id,
+            'invite_code' => (string) $inviteCodeModel->code,
+        ];
     }
 
 
@@ -148,26 +163,29 @@ class RegisterService
         HookManager::call('user.register.before', $request);
 
         $email = $request->input('email');
-        $password = $request->input('password');
-        $inviteCode = $request->input('invite_code');
+        try {
+            $user = DB::transaction(function () use ($request, $email) {
+                $code = $request->input('invite_code');
+                $attribution = $code ? $this->resolveInviteCodeForRegister($code) : [];
+                $user = app(UserService::class)->createUser([
+                    'email' => $email,
+                    'password' => $request->input('password'),
+                    'invite_user_id' => $attribution['invite_user_id'] ?? null,
+                    'register_invite_user_id' => $attribution['invite_user_id'] ?? null,
+                    'register_invite_code_id' => $attribution['invite_code_id'] ?? null,
+                    'register_invite_code' => $attribution['invite_code'] ?? null,
+                ]);
+                if (!$user->save()) {
+                    throw new ApiException(__('Register failed'), 500);
+                }
 
-        // 处理邀请码获取邀请人ID
-        $inviteUserId = null;
-        if ($inviteCode) {
-            $inviteUserId = $this->handleInviteCode($inviteCode);
-        }
-
-        // 创建用户
-        $userService = app(UserService::class);
-        $user = $userService->createUser([
-            'email' => $email,
-            'password' => $password,
-            'invite_user_id' => $inviteUserId,
-        ]);
-
-        // 保存用户
-        if (!$user->save()) {
-            return [false, [500, __('Register failed')]];
+                return $user;
+            });
+        } catch (ApiException $e) {
+            if ($e->getCode() !== 500) {
+                throw $e;
+            }
+            return [false, [500, $e->getMessage()]];
         }
 
         HookManager::call('user.register.after', $user);

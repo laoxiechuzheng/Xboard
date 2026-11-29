@@ -44,6 +44,7 @@ const pages: RouteRecordRaw[] = [
 
   { path: 'finance/plan', component: () => import('@/views/finance/PlanView.vue'), meta: { title: '套餐管理' } },
   { path: 'finance/order', component: () => import('@/views/finance/OrderView.vue'), meta: { title: '订单管理' } },
+  { path: 'finance/affiliate', name: 'FinanceAffiliate', component: () => import('@/views/finance/AffiliateView.vue'), meta: { title: '邀请与佣金' } },
   { path: 'finance/coupon', component: () => import('@/views/finance/CouponView.vue'), meta: { title: '优惠券管理' } },
   { path: 'finance/gift-card', component: () => import('@/views/finance/GiftCardView.vue'), meta: { title: '礼品卡管理' } },
 

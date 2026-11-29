@@ -4,10 +4,11 @@ namespace App\Http\Middleware;
 
 use App\Models\AdminAuditLog;
 use Closure;
+use Illuminate\Support\Arr;
 
 class RequestLog
 {
-    private const SENSITIVE_KEYS = ['password', 'token', 'secret', 'key', 'api_key'];
+    private const SENSITIVE_KEYS = ['password', 'token', 'secret', 'key', 'api_key', 'commission_withdraw_account'];
 
     public function handle($request, Closure $next)
     {
@@ -24,13 +25,22 @@ class RequestLog
             }
 
             $action = $this->resolveAction($request->path());
-            $data = collect($request->all())->except(self::SENSITIVE_KEYS)->toArray();
+            $data = Arr::except($request->all(), self::SENSITIVE_KEYS);
+            $uri = $request->getRequestUri();
+            $query = $request->query();
+            $safeQuery = Arr::except($query, self::SENSITIVE_KEYS);
+            if ($safeQuery !== $query) {
+                $uri = explode('?', $uri, 2)[0];
+                if ($safeQuery !== []) {
+                    $uri .= '?' . http_build_query($safeQuery, '', '&', PHP_QUERY_RFC3986);
+                }
+            }
 
             AdminAuditLog::insert([
                 'admin_id' => $admin->id,
                 'action' => $action,
                 'method' => $request->method(),
-                'uri' => $request->getRequestUri(),
+                'uri' => $uri,
                 'request_data' => json_encode($data, JSON_UNESCAPED_UNICODE),
                 'ip' => $request->getClientIp(),
                 'created_at' => time(),

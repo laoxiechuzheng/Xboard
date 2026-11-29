@@ -56,6 +56,9 @@ class UserRoute
             $router->get('/invite/save', [InviteController::class, 'save']);
             $router->get('/invite/fetch', [InviteController::class, 'fetch']);
             $router->get('/invite/details', [InviteController::class, 'details']);
+            $router->get('/invite/invitees', [InviteController::class, 'invitees']);
+            $router->get('/invite/orders', [InviteController::class, 'orders']);
+            $router->get('/invite/ledger', [InviteController::class, 'ledger']);
             // Notice
             $router->get('/notice/fetch', [NoticeController::class, 'fetch']);
             // Ticket

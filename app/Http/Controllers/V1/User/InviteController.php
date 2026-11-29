@@ -7,11 +7,14 @@ use App\Http\Controllers\Controller;
 use App\Http\Resources\ComissionLogResource;
 use App\Http\Resources\InviteCodeResource;
 use App\Models\CommissionLog;
+use App\Models\CommissionLedger;
 use App\Models\InviteCode;
 use App\Models\Order;
 use App\Models\User;
+use App\Services\AffiliateQueryService;
 use App\Utils\Helper;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
 class InviteController extends Controller
 {
@@ -75,5 +78,49 @@ class InviteController extends Controller
             'stat' => $stat
         ];
         return $this->success($data);
+    }
+
+    public function invitees(Request $request, AffiliateQueryService $affiliate)
+    {
+        $filters = $this->affiliateFilters($request, [
+            'invite_code' => 'nullable|string|max:32',
+            'has_order' => 'nullable|string|in:all,yes,no',
+            'sort' => 'nullable|string|in:registered_desc,registered_asc',
+        ]);
+
+        return $this->success($affiliate->userInvitees($request->user()->id, $filters));
+    }
+
+    public function orders(Request $request, AffiliateQueryService $affiliate)
+    {
+        $filters = $this->affiliateFilters($request, [
+            'invitee_id' => 'nullable|integer|min:1',
+            'relation_type' => 'nullable|string|in:all,direct,indirect',
+            'commission_state' => ['nullable', 'string', Rule::in(['all', ...AffiliateQueryService::COMMISSION_STATES])],
+            'trade_no' => 'nullable|string|max:36',
+        ]);
+
+        return $this->success($affiliate->userOrders($request->user()->id, $filters));
+    }
+
+    public function ledger(Request $request, AffiliateQueryService $affiliate)
+    {
+        $filters = $this->affiliateFilters($request, [
+            'category' => 'nullable|string|in:all,withdrawals,deductions,credits',
+            'type' => ['nullable', 'string', Rule::in(CommissionLedger::TYPES)],
+            'balance_account' => 'nullable|string|in:all,commission_balance,balance',
+        ]);
+
+        return $this->success($affiliate->userLedger($request->user()->id, $filters));
+    }
+
+    private function affiliateFilters(Request $request, array $rules): array
+    {
+        return $request->validate($rules + [
+            'current' => 'nullable|integer|min:1',
+            'page_size' => 'nullable|integer|min:1|max:50',
+            'start_at' => 'nullable|integer|min:0',
+            'end_at' => ['nullable', 'integer', 'min:0', Rule::when($request->filled('start_at'), 'gte:start_at')],
+        ]);
     }
 }

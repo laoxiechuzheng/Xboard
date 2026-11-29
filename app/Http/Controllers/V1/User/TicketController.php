@@ -8,7 +8,6 @@ use App\Http\Requests\User\TicketWithdraw;
 use App\Http\Resources\TicketResource;
 use App\Models\Ticket;
 use App\Models\TicketMessage;
-use App\Models\User;
 use App\Services\TicketService;
 use App\Utils\Dict;
 use Illuminate\Http\Request;
@@ -126,28 +125,20 @@ class TicketController extends Controller
         ) {
             return $this->fail([422, __('Unsupported withdrawal method')]);
         }
-        $user = User::find($request->user()->id);
-        $limit = admin_setting('commission_withdraw_limit', 100);
-        if ($limit > ($user->commission_balance / 100)) {
-            return $this->fail([422, __('The current required minimum withdrawal commission is :limit', ['limit' => $limit])]);
-        }
-        try {
-            $ticketService = new TicketService();
-            $subject = __('[Commission Withdrawal Request] This ticket is opened by the system');
-            $message = sprintf(
-                "%s\r\n%s",
-                __('Withdrawal method') . "：" . $request->input('withdraw_method'),
-                __('Withdrawal account') . "：" . $request->input('withdraw_account')
-            );
-            $ticket = $ticketService->createTicket(
-                $request->user()->id,
-                $subject,
-                2,
-                $message
-            );
-        } catch (\Exception $e) {
-            throw $e;
-        }
+        $method = $request->input('withdraw_method');
+        $account = $request->input('withdraw_account');
+        $ticketService = new TicketService();
+        $ticket = $ticketService->createWithdrawTicket(
+            $request->user()->id,
+            __('[Commission Withdrawal Request] This ticket is opened by the system'),
+            2,
+            sprintf("%s\r\n%s", __('Withdrawal method') . '：' . $method, __('Withdrawal account') . '：' . $account),
+            [
+                'withdraw_method' => $method,
+                'withdraw_account' => $account,
+                'requested_amount' => $request->filled('withdraw_amount') ? $request->integer('withdraw_amount') : null,
+            ],
+        );
         HookManager::call('ticket.create.after', $ticket);
         return $this->success(true);
     }
