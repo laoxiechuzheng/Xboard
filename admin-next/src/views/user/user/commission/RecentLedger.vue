@@ -8,7 +8,7 @@ import { fmtCents, signedCents } from '@/views/finance/affiliate/money'
 import { formatTime } from '@/utils/format'
 import { duplicateWarning } from './commissionForm'
 
-const props = defineProps<{ rows: LedgerLite[]; ticketId: number | null; userId: number }>()
+const props = defineProps<{ rows: LedgerLite[]; ticketId: number | null; userId: number; compact?: boolean }>()
 const open = ref(false)
 const contentId = useId()
 const warning = computed(() => duplicateWarning(props.rows, props.ticketId, Math.floor(Date.now() / 1000)))
@@ -19,7 +19,7 @@ function openLedger() {
 </script>
 
 <template>
-  <div class="recent">
+  <div :class="['recent', { compact }]">
     <button type="button" class="recent-toggle" :disabled="!latest" :aria-expanded="open" :aria-controls="contentId" @click="open = !open">
       <n-icon size="14" aria-hidden="true"><time-outline /></n-icon>
       <template v-if="latest">
@@ -29,7 +29,7 @@ function openLedger() {
       </template>
       <template v-else>账本启用以来暂无佣金变动记录</template>
     </button>
-    <div v-if="warning" class="warning"><n-icon aria-hidden="true"><warning-outline /></n-icon> {{ warning }}</div>
+    <div v-if="warning && !compact" class="warning"><n-icon aria-hidden="true"><warning-outline /></n-icon> {{ warning }}</div>
     <div :id="contentId" :class="['collapse', { open }]" :inert="!open">
       <div class="clip">
         <div v-for="row in rows.slice(0, 5)" :key="row.id" class="entry">
@@ -71,5 +71,12 @@ function openLedger() {
 .collapse { display: grid; grid-template-rows: 0fr; opacity: 0; transition: grid-template-rows 220ms cubic-bezier(0.2,0,0,1), opacity 180ms ease-out; }
 .collapse.open { grid-template-rows: 1fr; opacity: 1; }
 .clip { min-height: 0; overflow: hidden; }
+.recent.compact { display: contents; }
+.compact > .collapse { grid-column: 1 / -1; margin-bottom: -8px; }
+.compact > .collapse.open { margin-bottom: 0; }
+.compact .recent-toggle { min-width: 0; border-style: dashed; }
+.compact .recent-toggle:hover:not(:disabled) { border-color: var(--tone-border); }
+.compact .summary { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.compact .chevron { transition: transform 150ms ease-out; }
 @media (prefers-reduced-motion: reduce) { .recent * { transition: none !important; animation: none !important; } }
 </style>

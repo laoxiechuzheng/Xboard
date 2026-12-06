@@ -17,6 +17,8 @@ class UserUpdate extends FormRequest
         'commission_user_note',
         'commission_admin_note',
         'commission_idempotency_key',
+        'commission_auto_reply_ticket',
+        'commission_reply_ticket_id',
     ];
 
     /**
@@ -52,6 +54,8 @@ class UserUpdate extends FormRequest
             'commission_user_note' => 'nullable|string|max:255',
             'commission_admin_note' => 'nullable|string|max:500',
             'commission_idempotency_key' => 'nullable|string|max:128',
+            'commission_auto_reply_ticket' => 'nullable|boolean',
+            'commission_reply_ticket_id' => 'nullable|integer|min:1',
             'remarks' => 'nullable',
             'speed_limit' => 'nullable|integer',
             'device_limit' => 'nullable|integer',
@@ -90,6 +94,9 @@ class UserUpdate extends FormRequest
             'd.integer' => '下行流量格式不正确',
             'balance.numeric' => '余额格式不正确',
             'commission_balance.numeric' => '佣金格式不正确',
+            'commission_auto_reply_ticket.boolean' => '自动回复工单开关格式不正确',
+            'commission_reply_ticket_id.integer' => '自动回复工单ID格式不正确',
+            'commission_reply_ticket_id.min' => '自动回复工单ID格式不正确',
             'password.min' => '密码长度最小8位',
             'speed_limit.integer' => '限速格式不正确',
             'device_limit.integer' => '设备数量格式不正确',

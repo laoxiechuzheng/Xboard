@@ -7,14 +7,16 @@ import { candidateLabels, legacyHint } from '@/views/finance/affiliate/labels'
 import { fmtCents } from '@/views/finance/affiliate/money'
 import { formatTime } from '@/utils/format'
 
-const props = defineProps<{ tickets: WithdrawCandidate[]; modelValue: number | null; focusedId: number | null; minimum: number; userId: number }>()
+const props = withDefaults(defineProps<{
+  tickets: WithdrawCandidate[]; modelValue: number | null; focusedId: number | null; minimum: number; userId: number; allowDeselect?: boolean
+}>(), { allowDeselect: true })
 const emit = defineEmits<{ 'update:modelValue': [number | null] }>()
 const open = ref(false)
 const group = ref<HTMLElement>()
 const titleId = useId()
 const visible = computed(() => open.value ? props.tickets : props.tickets.slice(0, 4))
 const tabStop = computed(() => visible.value.some((t) => t.ticket_id === props.modelValue) ? props.modelValue : visible.value[0]?.ticket_id)
-const select = (id: number) => emit('update:modelValue', id === props.modelValue ? null : id)
+const select = (id: number) => emit('update:modelValue', id === props.modelValue && props.allowDeselect ? null : id)
 function move(e: KeyboardEvent, i: number) {
   if (!['ArrowUp', 'ArrowLeft', 'ArrowDown', 'ArrowRight'].includes(e.key)) return
   e.preventDefault()
@@ -27,7 +29,7 @@ function move(e: KeyboardEvent, i: number) {
 
 <template>
   <div class="picker">
-    <div class="heading"><strong :id="titleId">关联提现工单</strong><span>可选，支持分批打款</span></div>
+    <div class="heading"><strong :id="titleId">关联提现工单</strong><span>{{ allowDeselect ? '可选，支持分批打款' : '支持分批打款' }}</span></div>
     <div v-if="tickets.length" ref="group" class="tickets" role="radiogroup" :aria-labelledby="titleId">
       <div
         v-for="(ticket, i) in visible" :key="ticket.ticket_id" role="radio"

@@ -14,11 +14,12 @@ trait ApiResponse
      * 成功
      * @param mixed $data
      * @param array $codeResponse
+     * @param array $extra
      * @return JsonResponse
      */
-    public function success($data = null, $codeResponse = ResponseEnum::HTTP_OK): JsonResponse
+    public function success($data = null, $codeResponse = ResponseEnum::HTTP_OK, array $extra = []): JsonResponse
     {
-        return $this->jsonResponse('success', $codeResponse, $data, null);
+        return $this->jsonResponse('success', $codeResponse, $data, null, $extra);
     }
 
     /**
@@ -39,9 +40,10 @@ trait ApiResponse
      * @param $codeResponse
      * @param $data
      * @param $error
+     * @param array $extra
      * @return JsonResponse
      */
-    private function jsonResponse($status, $codeResponse, $data, $error): JsonResponse
+    private function jsonResponse($status, $codeResponse, $data, $error, array $extra = []): JsonResponse
     {
         list($code, $message) = $codeResponse;
         return response()
@@ -51,7 +53,7 @@ trait ApiResponse
                 'message' => $message,
                 'data' => $data ?? null,
                 'error' => $error,
-            ], (int) substr(((string) $code), 0, 3));
+            ] + $extra, (int) substr(((string) $code), 0, 3));
     }
 
 

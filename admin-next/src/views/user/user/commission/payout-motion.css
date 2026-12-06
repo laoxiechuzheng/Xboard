@@ -1,0 +1,41 @@
+.payout-card.auto-enter { animation: payout-appear 180ms cubic-bezier(0.2,0,0,1); }
+@keyframes payout-appear { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+
+.payout-card .pc-swap-enter-active, .payout-card .payout-conflict-enter-active {
+  transition: opacity 160ms cubic-bezier(0.2,0,0,1), transform 160ms cubic-bezier(0.2,0,0,1);
+}
+.payout-card .pc-swap-leave-active { transition: opacity 100ms ease-in; }
+.payout-card .pc-swap-enter-from, .payout-card .payout-conflict-enter-from { opacity: 0; transform: translateY(-4px); }
+.payout-card .pc-swap-leave-to { opacity: 0; }
+.payout-card .payout-expanded.pc-swap-enter-active {
+  display: grid; grid-template-rows: 1fr;
+  transition: grid-template-rows 220ms cubic-bezier(0.2,0,0,1), opacity 160ms cubic-bezier(0.2,0,0,1), transform 160ms cubic-bezier(0.2,0,0,1);
+}
+.payout-card .payout-expanded.pc-swap-enter-from { grid-template-rows: 0fr; }
+.payout-card .pc-swap-enter-active > .expanded-content { min-height: 0; overflow: hidden; }
+
+.payout-card .amount-input.prefilled .n-input { animation: payout-prefill 900ms ease-in-out; }
+@keyframes payout-prefill {
+  0%, 100% { box-shadow: 0 0 0 0 transparent; }
+  50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--warning-color) 22%, transparent); }
+}
+.payout-card .payout-tick { animation: payout-tick 140ms cubic-bezier(0.2,0,0,1); }
+@keyframes payout-tick { from { opacity: .55; transform: translateY(2px); } to { opacity: 1; transform: none; } }
+
+.payout-card .payout-collapse {
+  display: grid; grid-template-rows: 0fr; opacity: 0;
+  transition: grid-template-rows 220ms cubic-bezier(0.2,0,0,1), opacity 180ms ease-out;
+}
+.payout-card .payout-collapse.open { grid-template-rows: 1fr; opacity: 1; }
+.payout-card .payout-clip { min-width: 0; min-height: 0; overflow: hidden; }
+.payout-card .payout-chevron { transition: transform 150ms ease-out; }
+.payout-card .payout-chevron.rotated { transform: rotate(180deg); }
+.payout-card .chip, .payout-card .compact, .payout-card .phrases button, .payout-card .admin-toggle {
+  transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+.payout-card .result-icon { animation: payout-result-pop 200ms cubic-bezier(0.34,1.56,0.64,1); }
+@keyframes payout-result-pop { from { opacity: 0; transform: scale(.6); } to { opacity: 1; transform: none; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .payout-card, .payout-card * { transition: none !important; animation: none !important; }
+}

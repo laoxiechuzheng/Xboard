@@ -22,11 +22,14 @@ import {
   NAlert,
   NDivider,
   NTag,
+  NIcon,
+  NTooltip,
   type FormInst,
   type FormRules,
   type FormItemRule,
   type InputNumberInst,
 } from 'naive-ui'
+import { AlertCircleOutline } from '@vicons/ionicons5'
 import { fetchCommissionContext, type CommissionContext } from '@/api/affiliate'
 import { fetchPlanOptions, type PlanBrief } from '@/api/common'
 import {
@@ -46,13 +49,14 @@ import CycleImpact from '../traffic-cycle/CycleImpact.vue'
 import { COMMISSION_TYPE_OPTIONS, truthy } from './helpers'
 import { fmtCents, signedCents } from '@/views/finance/affiliate/money'
 import CommissionChangePanel from './commission/CommissionChangePanel.vue'
+import PayoutQuickCard from './commission/PayoutQuickCard.vue'
 import { deriveMode, invalidMessages, type ContextState } from './commission/commissionForm'
 
 const props = withDefaults(defineProps<{ show: boolean; userId: number | null; user?: UserRow | null; ticketId?: number | null }>(), {
   user: null,
   ticketId: null,
 })
-const emit = defineEmits<{ 'update:show': [boolean]; saved: [] }>()
+const emit = defineEmits<{ 'update:show': [boolean]; saved: []; 'view-ticket': [number] }>()
 
 interface EditForm {
   email: string
@@ -87,6 +91,11 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const formRef = ref<FormInst | null>(null)
 const amountRef = ref<InputNumberInst | null>(null)
 const panelRef = ref<InstanceType<typeof CommissionChangePanel> | null>(null)
+const payoutRef = ref<InstanceType<typeof PayoutQuickCard> | null>(null)
+const payoutPaying = ref(false)
+const payoutExpanded = ref(false)
+const payoutDraft = ref<number | null>(null)
+const payoutCardAvailable = computed(() => ctx.value?.payout_defaults?.ticket_id != null)
 const ctxState = ref<ContextState>('idle')
 const ctx = ref<CommissionContext | null>(null)
 const ctxError = ref('')
@@ -97,13 +106,13 @@ const commissionFeedback = computed<{ text?: string; status?: 'warning' | 'succe
   if (ctxState.value === 'loading') return { text: '正在载入最新佣金余额…' }
   if (ctxState.value === 'error') return { text: '佣金上下文载入失败，暂不可修改佣金', status: 'warning' }
   const mode = commissionMode.value
-  if (mode === 'none') return {}
+  if (mode === 'none') return { text: payoutExpanded.value && !appState.isMobile ? '直接修改此处为手动调佣；提现打款请用下方快捷卡' : undefined }
   if (mode === 'deduct' || mode === 'add') return { text: '较原值 ' + signedCents(commissionDelta.value), status: mode === 'deduct' ? 'warning' : 'success' }
   return { text: invalidMessages[mode], status: 'error' }
 })
 const submitLabel = computed(() => {
   const mode = commissionMode.value
-  if (mode !== 'deduct' && mode !== 'add') return '提交'
+  if (mode !== 'deduct' && mode !== 'add') return '保存用户资料'
   if (appState.isMobile) return '保存并登记'
   return '保存并登记' + (mode === 'deduct' ? '扣除 ' : '增加 ') + signedCents(commissionDelta.value)
 })
@@ -113,6 +122,7 @@ const saving = ref(false)
 const plans = ref<PlanBrief[]>([])
 const form = reactive<EditForm>(blankForm())
 let initial: EditForm = blankForm()
+const drawerCycle = ref(0)
 
 function blankForm(): EditForm {
   return {
@@ -186,12 +196,14 @@ function resetContext() {
   ctx.value = null
   ctxState.value = 'idle'
   ctxError.value = ''
+  payoutDraft.value = null
+  payoutExpanded.value = payoutPaying.value = false
   panelRef.value?.reset()
 }
 
-async function reloadContext({ resetAmount }: { resetAmount: boolean }) {
+async function reloadContext({ resetAmount }: { resetAmount: boolean }): Promise<boolean> {
   const userId = props.userId ?? props.user?.id
-  if (!userId) return
+  if (!userId) return false
   const my = openSeq
   const ticketId = props.ticketId
   contextRequest?.abort()
@@ -201,15 +213,17 @@ async function reloadContext({ resetAmount }: { resetAmount: boolean }) {
   ctxError.value = ''
   try {
     const data = await fetchCommissionContext({ user_id: userId, ticket_id: ticketId }, { silent: true, signal: controller.signal })
-    if (my !== openSeq || controller.signal.aborted) return
+    if (my !== openSeq || controller.signal.aborted) return false
     if (data?.user?.id !== userId || !Number.isSafeInteger(data.user.commission_balance)) throw new Error('佣金余额响应异常')
     ctx.value = data
     if (resetAmount) form.commission_balance = initial.commission_balance = data.user.commission_balance / 100
     ctxState.value = 'ready'
+    return true
   } catch (error) {
-    if (my !== openSeq || controller.signal.aborted) return
+    if (my !== openSeq || controller.signal.aborted) return false
     ctxError.value = error instanceof Error ? error.message : '请求失败'
     ctxState.value = 'error'
+    return false
   } finally {
     if (contextRequest === controller) contextRequest = null
   }
@@ -217,6 +231,7 @@ async function reloadContext({ resetAmount }: { resetAmount: boolean }) {
 
 async function open() {
   const my = ++openSeq
+  drawerCycle.value++
   resetContext()
   formRef.value?.restoreValidation()
   if (props.user) applyRow(props.user)
@@ -266,7 +281,31 @@ onBeforeUnmount(() => {
 })
 
 function close() {
+  if (payoutPaying.value) {
+    message.warning('正在扣除佣金，请稍候完成')
+    return
+  }
   emit('update:show', false)
+}
+
+function onDrawerShow(value: boolean) {
+  if (value) emit('update:show', true)
+  else close()
+}
+
+function applyPayout(afterBalance: number) {
+  if (ctx.value) {
+    ctx.value.user.commission_balance = afterBalance
+    ctx.value.user.commission_balance_yuan = afterBalance / 100
+  }
+  form.commission_balance = initial.commission_balance = afterBalance / 100
+  void reloadContext({ resetAmount: true })
+  emit('saved')
+}
+
+function closePayout(ticketId?: number) {
+  if (ticketId !== undefined) emit('view-ticket', ticketId)
+  close()
 }
 
 const planOptions = computed(() => plans.value.map((p) => ({ label: p.name, value: p.id })))
@@ -387,15 +426,18 @@ function buildPayload(): UserUpdatePayload {
   return p
 }
 
+const otherDirtyCount = computed(() => !row.value ? 0 : Number(inviterChanged.value) + Object.keys(buildPayload())
+  .filter((field) => field !== 'id' && field !== 'invite_user_email' && !field.startsWith('cycle_')).length)
+
 async function submit() {
-  if (!row.value || saving.value || loading.value) return
+  if (!row.value || saving.value || loading.value || payoutPaying.value) return
   const my = openSeq
   try {
     await formRef.value?.validate()
   } catch {
     return
   }
-  if (my !== openSeq || saving.value) return
+  if (my !== openSeq || saving.value || payoutPaying.value) return
   const payload = buildPayload()
   const keys = Object.keys(payload).filter((k) => k !== 'id' && k !== 'invite_user_email' && !k.startsWith('cycle_'))
   const mode = commissionMode.value
@@ -457,6 +499,7 @@ async function submit() {
       message.info(selected?.status === 1 ? label + ' 仍保持关闭' : label + ' 仍保持开启，如需请回复或关闭工单', { duration: 6000 })
     }
     panelRef.value?.reset()
+    if (mode === 'none' && payoutDraft.value !== null) message.info('快捷打款草稿未扣除，已丢弃', { duration: 4000 })
     emit('saved')
     close()
   } catch (error) {
@@ -471,7 +514,7 @@ const titleSuffix = computed(() => (row.value ? `#${row.value.id}` : ''))
 </script>
 
 <template>
-  <n-drawer :show="show" :width="drawerWidth" placement="right" @update:show="(v: boolean) => emit('update:show', v)">
+  <n-drawer :show="show" :width="drawerWidth" placement="right" @update:show="onDrawerShow">
     <n-drawer-content closable :native-scrollbar="false" body-content-class="edit-body">
       <template #header>
         <div class="drawer-head">
@@ -617,7 +660,7 @@ const titleSuffix = computed(() => (row.value ? `#${row.value.id}` : ''))
               <n-input-number
                 ref="amountRef"
                 v-model:value="form.commission_balance"
-                :disabled="ctxState !== 'ready' || saving"
+                :disabled="ctxState !== 'ready' || saving || payoutPaying"
                 :precision="2"
                 :show-button="false"
                 placeholder="请输入佣金余额"
@@ -627,6 +670,15 @@ const titleSuffix = computed(() => (row.value ? `#${row.value.id}` : ''))
               </n-input-number>
             </n-form-item-gi>
           </n-grid>
+          <payout-quick-card
+            v-if="row && show" :key="drawerCycle" ref="payoutRef" :user-id="row.id" :user-email="row.email"
+            :is-self="isSelf" :ctx="ctx" :ctx-state="ctxState" :baseline-cents="baselineCents"
+            :focused-ticket-id="ticketId" :paused="commissionMode !== 'none'" :drawer-saving="saving || loading"
+            :other-dirty-count="otherDirtyCount" :reload-context="() => reloadContext({ resetAmount: true })"
+            @paying="payoutPaying = $event" @paid="applyPayout" @close-drawer="closePayout"
+            @restore-amount="form.commission_balance = baselineCents === null ? null : baselineCents / 100"
+            @draft-change="payoutDraft = $event" @expanded-change="payoutExpanded = $event"
+          />
           <commission-change-panel
             v-if="row"
             ref="panelRef"
@@ -637,6 +689,7 @@ const titleSuffix = computed(() => (row.value ? `#${row.value.id}` : ''))
             :ctx-state="ctxState"
             :ctx-error="ctxError"
             :focused-ticket-id="ticketId"
+            :payout-card-available="payoutCardAvailable"
             @set-amount="form.commission_balance = $event"
             @reload-context="reloadContext"
             @focus-input="amountRef?.focus()"
@@ -704,8 +757,17 @@ const titleSuffix = computed(() => (row.value ? `#${row.value.id}` : ''))
 
       <template #footer>
         <div class="footer">
-          <n-button @click="close">取消</n-button>
-          <n-button type="primary" :loading="saving" :disabled="loading || !row" @click="submit">{{ submitLabel }}</n-button>
+          <button v-if="commissionMode === 'none' && payoutDraft !== null && !payoutPaying && !saving" type="button" class="draft-hint" @click="payoutRef?.focusDraft()">
+            <n-icon size="13" aria-hidden="true"><alert-circle-outline /></n-icon>
+            <span>快捷打款 {{ signedCents(-payoutDraft) }} 尚未扣除，底部保存不会扣佣</span>
+          </button>
+          <div class="footer-actions">
+            <n-button @click="close">取消</n-button>
+            <n-tooltip :disabled="!payoutPaying">
+              <template #trigger><span><n-button type="primary" :loading="saving" :disabled="loading || !row || payoutPaying" @click="submit">{{ submitLabel }}</n-button></span></template>
+              正在扣除佣金…
+            </n-tooltip>
+          </div>
         </div>
       </template>
     </n-drawer-content>
@@ -763,8 +825,24 @@ const titleSuffix = computed(() => (row.value ? `#${row.value.id}` : ''))
 }
 .footer {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 0;
+  width: 100%;
   gap: 8px;
+}
+.footer-actions { display: flex; margin-inline-start: auto; gap: 8px; flex: none; }
+.draft-hint {
+  display: flex; align-items: center; min-width: 0; padding: 0; border: 0; background: transparent;
+  font: inherit; font-size: 12px; color: var(--warning-color); cursor: pointer;
+  gap: 8px;
+}
+.draft-hint :deep(.n-icon) { flex: none; }
+.draft-hint span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 480px) {
+  .footer { flex-wrap: wrap; }
+  .draft-hint { flex-basis: 100%; text-align: left; }
+  .draft-hint span { white-space: normal; }
 }
 :deep(.n-divider:not(.n-divider--vertical)) {
   margin: 8px 0 16px;

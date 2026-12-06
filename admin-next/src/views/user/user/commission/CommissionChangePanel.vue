@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, useId, watch } from 'vue'
-import { NAlert, NButton, NIcon, NInput, NRadioButton, NRadioGroup, NSelect, NSpin, NTag, NTooltip } from 'naive-ui'
+import { NAlert, NButton, NIcon, NInput, NInputNumber, NRadioButton, NRadioGroup, NSelect, NSpin, NTag, NTooltip } from 'naive-ui'
 import {
   AlertCircleOutline, ArrowForwardOutline, CheckmarkOutline, CloseOutline, EyeOutline, InformationCircleOutline,
   LockClosedOutline, ReceiptOutline, RefreshOutline, ShieldCheckmarkOutline, SparklesOutline, TrendingUpOutline,
@@ -17,7 +17,7 @@ import WithdrawTicketPicker from './WithdrawTicketPicker.vue'
 import RecentLedger from './RecentLedger.vue'
 import {
   appendPhrase, buildCommissionPayload, deriveMode, initialDeductType, intentFingerprint, invalidMessages,
-  isActionable, orderedCandidates, parseCommissionConflict, pickInitialTicket, quickDeductDisabledReason, suggestDeductCents, validateCommission,
+  isActionable, orderedCandidates, parseCommissionConflict, parseCommissionYuanCents, payoutTargetCents, pickInitialTicket, quickDeductDisabledReason, suggestDeductCents, validateCommission, yuanToCents,
   type CommissionField, type Conflict, type ContextState, type DeductType, type PanelState,
 } from './commissionForm'
 
@@ -29,6 +29,7 @@ const props = defineProps<{
   ctxState: ContextState
   ctxError: string
   focusedTicketId: number | null
+  payoutCardAvailable?: boolean
 }>()
 const emit = defineEmits<{
   'set-amount': [number]
@@ -68,6 +69,24 @@ const mode = computed(() => deriveMode(props.baselineCents, props.currentYuan))
 const target = computed(() => Math.round((props.currentYuan ?? 0) * 100))
 const baseline = computed(() => props.baselineCents ?? 0)
 const deduction = computed(() => baseline.value - target.value)
+const deductionInputYuan = ref(0)
+const editingDeduction = ref(false)
+function setDeduction(yuan: number | null) {
+  const cents = yuanToCents(yuan)
+  if (cents !== null) {
+    deductionInputYuan.value = cents / 100
+    emit('set-amount', payoutTargetCents(baseline.value, cents) / 100)
+  }
+}
+function startDeductionEdit() {
+  deductionInputYuan.value = deduction.value / 100
+  editingDeduction.value = true
+}
+function previewDeduction(event: Event) {
+  if (!(event.target instanceof HTMLInputElement)) return
+  const cents = parseCommissionYuanCents(event.target.value)
+  if (cents !== null && cents > 0 && cents <= baseline.value) emit('set-amount', payoutTargetCents(baseline.value, cents) / 100)
+}
 const active = computed(() => mode.value !== 'none')
 const isDeduct = computed(() => mode.value === 'deduct')
 const isAdd = computed(() => mode.value === 'add')
@@ -133,6 +152,7 @@ function applyTicketQuickDeduct(ticket: WithdrawCandidate, event: MouseEvent) {
 }
 
 watch(mode, (value) => {
+  if (value !== 'deduct') editingDeduction.value = false
   if (value === 'deduct') {
     if (!typeTouched) type.value = initialDeductType()
     if (preselect !== null || (!ticketTouched && type.value === 'withdraw_payout')) {
@@ -284,7 +304,7 @@ defineExpose({ blocker, params, handleSubmitError, reset })
       </template>
     </n-alert>
 
-    <section v-if="ctxState === 'ready' && mode === 'none' && guideTickets.length && !guideDismissed" class="guide">
+    <section v-if="ctxState === 'ready' && mode === 'none' && guideTickets.length && !guideDismissed && !payoutCardAvailable" class="guide">
       <header class="title-row">
         <n-icon size="15" aria-hidden="true"><sparkles-outline /></n-icon>
         <strong>检测到 {{ guideTickets.length }} 笔待处理提现申请</strong>
@@ -327,7 +347,16 @@ defineExpose({ blocker, params, handleSubmitError, reset })
             </header>
             <p v-if="isDeduct && clippedAmount !== null" class="warning small">申请剩余额 {{ fmtCents(clippedAmount) }} 超过当前佣金余额，已按余额上限填入。</p>
             <p v-if="fieldErrors.balance || fieldErrors.intent" class="field-error" role="alert">{{ fieldErrors.balance ?? fieldErrors.intent }}</p>
-            <compare-strip :baseline-cents="baseline" :target-cents="target" :direction="isDeduct ? 'deduct' : 'add'" @restore="$emit('set-amount', baseline / 100)" />
+            <compare-strip :baseline-cents="baseline" :target-cents="target" :direction="isDeduct ? 'deduct' : 'add'" :show-restore="!isDeduct" @restore="$emit('set-amount', baseline / 100)" />
+            <div v-if="isDeduct" class="manual-deduction">
+              <label :for="id + '-deduction'" class="meta">按扣除金额填写</label>
+              <n-input-number :value="editingDeduction ? deductionInputYuan : deduction / 100" :input-props="{ id: id + '-deduction' }"
+                size="small" :precision="2" :min="0" :max="baseline / 100" :show-button="false" @update:value="setDeduction"
+                @focus="startDeductionEdit" @input="previewDeduction" @blur="editingDeduction = false">
+                <template #prefix>¥</template>
+              </n-input-number>
+              <n-button text size="tiny" @click="$emit('set-amount', baseline / 100)">恢复原值</n-button>
+            </div>
 
             <div v-if="isDeduct">
               <n-radio-group :value="type" class="type-options" size="small" aria-label="扣除类型" @update:value="changeType">
@@ -366,7 +395,7 @@ defineExpose({ blocker, params, handleSubmitError, reset })
                     <span v-if="fieldErrors.account" class="field-error">{{ fieldErrors.account }}</span>
                     <span v-if="maskWithdrawAccount(account)" class="meta">用户前台将显示为 <strong class="mono">{{ maskWithdrawAccount(account) }}</strong>；审计日志不落明文。</span>
                   </div>
-                  <div class="meta"><n-icon aria-hidden="true"><information-circle-outline /></n-icon> 保存后将同步扣减佣金并记录在案，用户可在前台查询；本操作不会自动回复或关闭关联工单（支持分批打款）。</div>
+                  <div class="meta"><n-icon aria-hidden="true"><information-circle-outline /></n-icon> 保存后同步扣减并记录在案；如需自动回复工单，请使用上方快捷提现打款。</div>
                 </div>
               </div>
             </div>
@@ -399,6 +428,9 @@ defineExpose({ blocker, params, handleSubmitError, reset })
 
 <style scoped>
 .commission { min-width: 0; color: var(--text-color); font-size: 13px; line-height: 1.6; }
+.manual-deduction { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.manual-deduction :deep(.n-input-number) { width: 140px; }
+.manual-deduction :deep(.n-button) { margin-left: auto; }
 .cc-panel, .guide, .note, .invalid {
   --tone-bg: color-mix(in srgb, var(--tone) 6%, transparent);
   --tone-bg-2: color-mix(in srgb, var(--tone) 12%, transparent);

@@ -117,12 +117,19 @@ class CommissionLedgerService
             'params' => $params,
             'cycle' => $cycleOptions,
         ];
+        if ((bool) ($commissionOptions['commission_auto_reply_ticket'] ?? false)) {
+            $input['auto_reply_ticket'] = true;
+        }
+        $replyTicketId = $this->optionInt($commissionOptions, 'commission_reply_ticket_id');
+        if ($replyTicketId !== null) {
+            $input['reply_ticket_id'] = $replyTicketId;
+        }
 
         return hash('sha256', json_encode($this->sortMaps($input), JSON_THROW_ON_ERROR));
     }
 
-    /** @return array{user: User, idempotent_replay: bool, ledger: ?CommissionLedger} */
-    public function applyAdminUserUpdate(User $user, array $params, array $cycleOptions, array $commissionOptions, ?int $adminId = null, ?string $rawPassword = null): array
+    /** @return array{user: User, idempotent_replay: bool, ledger: ?CommissionLedger, user_note_auto_generated: bool} */
+    public function applyAdminUserUpdate(User $user, array $params, array $cycleOptions, array $commissionOptions, ?int $adminId = null, ?string $rawPassword = null, bool $preserveInviter = false): array
     {
         $key = $this->optionText($commissionOptions, 'commission_idempotency_key');
         $changeType = $commissionOptions['commission_change_type'] ?? null;
@@ -131,17 +138,24 @@ class CommissionLedgerService
             throw new ApiException('未修改佣金余额时不可传入佣金幂等键', 422);
         }
 
-        return DB::transaction(function () use ($user, $params, $cycleOptions, $commissionOptions, $adminId, $rawPassword, $key, $changeType, $hasTarget) {
+        $result = DB::transaction(function () use ($user, $params, $cycleOptions, $commissionOptions, $adminId, $rawPassword, $preserveInviter, $key, $changeType, $hasTarget) {
             $lockedUser = User::whereKey($user->id)->lockForUpdate()->first();
             if (!$lockedUser) {
                 throw new ApiException('用户不存在', 400202);
             }
 
             $hash = $this->buildAdminUpdateRequestHash($lockedUser->id, $adminId, $params, $cycleOptions, $commissionOptions, $rawPassword);
+            $legacyHash = null;
             if ($key !== null) {
+                // Before the inviter guard, an omitted invite_user_email added a null invite_user_id to the hash.
+                if ($preserveInviter && !array_key_exists('invite_user_id', $params)
+                    && !($commissionOptions['commission_auto_reply_ticket'] ?? false)
+                    && !isset($commissionOptions['commission_reply_ticket_id'])) {
+                    $legacyHash = $this->buildAdminUpdateRequestHash($lockedUser->id, $adminId, $params + ['invite_user_id' => null], $cycleOptions, $commissionOptions, $rawPassword);
+                }
                 $existing = CommissionLedger::where('idempotency_key', $key)->lockForUpdate()->first();
                 if ($existing) {
-                    return $this->replayAdminUpdate($lockedUser, $adminId, $hash, $existing);
+                    return $this->replayAdminUpdate($lockedUser, $adminId, $hash, $existing, $legacyHash);
                 }
             }
 
@@ -179,7 +193,7 @@ class CommissionLedgerService
 
                     $existing = CommissionLedger::where('idempotency_key', $key)->lockForUpdate()->first();
 
-                    return $this->replayAdminUpdate($lockedUser, $adminId, $hash, $existing);
+                    return $this->replayAdminUpdate($lockedUser, $adminId, $hash, $existing, $legacyHash);
                 }
             }
 
@@ -191,14 +205,22 @@ class CommissionLedgerService
 
             return ['user' => $lockedUser, 'idempotent_replay' => false, 'ledger' => $ledger];
         }, 3);
+
+        $ledger = $result['ledger'];
+        $result['user_note_auto_generated'] = $ledger !== null
+            && $ledger->type === CommissionLedger::TYPE_WITHDRAW_PAYOUT
+            && $this->optionText($commissionOptions, 'commission_user_note') === null
+            && $ledger->user_note !== null;
+
+        return $result;
     }
 
     /** @return array{user: User, idempotent_replay: true, ledger: CommissionLedger} */
-    private function replayAdminUpdate(User $user, ?int $adminId, string $hash, ?CommissionLedger $existing): array
+    private function replayAdminUpdate(User $user, ?int $adminId, string $hash, ?CommissionLedger $existing, ?string $legacyHash): array
     {
         $existingHash = $existing?->metadata['request_hash'] ?? null;
         if (!$existing || $existing->user_id !== (int) $user->id || $existing->admin_id !== $adminId
-            || !is_string($existingHash) || !hash_equals($existingHash, $hash)) {
+            || !is_string($existingHash) || (!hash_equals($existingHash, $hash) && ($legacyHash === null || !hash_equals($existingHash, $legacyHash)))) {
             throw CommissionConflictException::idempotencyKeyConflict();
         }
 
@@ -221,6 +243,18 @@ class CommissionLedgerService
 
     private function adminEntry(User $user, int $target, int $delta, ?string $changeType, array $options): array
     {
+        $autoReply = (bool) ($options['commission_auto_reply_ticket'] ?? false);
+        $replyTicketId = $this->optionInt($options, 'commission_reply_ticket_id');
+        if (!$autoReply && $replyTicketId !== null) {
+            throw new ApiException('未开启自动回复工单时不可指定回复工单ID', 422);
+        }
+        if ($autoReply && ($delta >= 0 || $changeType !== CommissionLedger::TYPE_WITHDRAW_PAYOUT)) {
+            throw new ApiException('仅提现打款扣除支持自动回复工单', 422);
+        }
+        if ($autoReply && $replyTicketId !== null && !Ticket::whereKey($replyTicketId)->where('user_id', $user->id)->exists()) {
+            throw new ApiException('自动回复目标工单不存在或不属于当前用户', 422);
+        }
+
         // A legacy negative balance may be echoed unchanged while saving unrelated fields.
         if ($delta === 0 && $changeType === null) {
             return [];
@@ -260,15 +294,39 @@ class CommissionLedgerService
             throw new ApiException('关联工单不存在或不属于当前用户', 422);
         }
 
+        $account = $this->optionText($options, 'commission_withdraw_account');
+        if ($type === CommissionLedger::TYPE_WITHDRAW_PAYOUT && $userNote === null) {
+            $userNote = $this->defaultPayoutUserNote(-$delta, $method, $account);
+        }
+
         return [
             'type' => $type,
             'source' => $modern ? CommissionLedger::SOURCE_ADMIN_USER_UPDATE : CommissionLedger::SOURCE_LEGACY_USER_UPDATE,
             'ticket_id' => $ticketId,
             'withdraw_method' => $method,
-            'withdraw_account' => $this->optionText($options, 'commission_withdraw_account'),
+            'withdraw_account' => $account,
             'user_note' => $userNote,
             'admin_note' => $adminNote,
         ];
+    }
+
+    private function defaultPayoutUserNote(int $amount, ?string $method, ?string $account): string
+    {
+        $method = AffiliateQueryService::cleanPayoutLine($method);
+        $maskedAccount = AffiliateQueryService::maskPayoutWithdrawAccount($account);
+        $note = '已打款 ' . number_format($amount / 100, 2, '.', '') . ' 元';
+        if ($maskedAccount !== null) {
+            $prefix = $note . '（' . ($method === '' ? '' : $method . ' · ') . '账号 ';
+            $note = $prefix . $maskedAccount . '）';
+            $available = 255 - mb_strlen($prefix . '）', 'UTF-8');
+            if (mb_strlen($note, 'UTF-8') > 255 && $available >= 2) {
+                $note = $prefix . mb_substr($maskedAccount, 0, $available - 1, 'UTF-8') . '…）';
+            }
+        } elseif ($method !== '') {
+            $note .= '（' . $method . '）';
+        }
+
+        return mb_strlen($note, 'UTF-8') <= 255 ? $note : mb_substr($note, 0, 254, 'UTF-8') . '…';
     }
 
     public function recordUserTransfer(User $lockedUser, int $amountCents, int $beforeCents, int $afterCents): CommissionLedger

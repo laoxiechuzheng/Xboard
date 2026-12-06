@@ -155,6 +155,44 @@ export function updateUser(payload: UserUpdatePayload, opts: { silent?: boolean 
   return http.post<boolean>('/user/update', payload, opts)
 }
 
+export interface CommissionTicketReplyResult {
+  requested: boolean
+  status: 'replied' | 'skipped' | 'failed'
+  reason: 'not_requested' | 'idempotent_replay' | 'no_open_ticket' | 'ticket_closed' | 'ticket_not_found'
+    | 'missing_admin_id' | 'self_operation_skipped' | 'reply_write_failed' | null
+  ticket_id: number | null
+  ticket_subject: string | null
+  message_id: number | null
+  notify_warnings: string[]
+}
+
+export interface CommissionUpdateResult {
+  idempotent_replay: boolean
+  ledger_id: number
+  type: 'withdraw_payout' | 'admin_deduct' | 'admin_add'
+  amount: number
+  before_balance: number
+  after_balance: number
+  ticket_id: number | null
+  withdraw_method: string | null
+  withdraw_account_masked: string | null
+  user_note: string | null
+  user_note_auto_generated: boolean
+  ticket_reply: CommissionTicketReplyResult
+}
+
+export interface UserUpdateRawResponse {
+  status: 'success'
+  message: string
+  data: true
+  error: null
+  commission_result?: CommissionUpdateResult
+}
+
+export function updateUserRaw(payload: { id: number } & CommissionUpdateFields, opts: { silent?: boolean } = {}) {
+  return http.post<UserUpdateRawResponse>('/user/update', payload, { ...opts, raw: true })
+}
+
 export interface UserGeneratePayload {
   email_prefix: string | null
   email_suffix: string

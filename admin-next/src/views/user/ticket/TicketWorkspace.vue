@@ -119,6 +119,13 @@ function select(id: number) {
   if (props.mobile) sideCollapsed.value = true
 }
 
+function reload(ticketId = activeId.value) {
+  if (ticketId !== activeId.value) select(ticketId)
+  else void loadDetail({ quiet: true, force: true })
+}
+
+defineExpose({ reload })
+
 watch(
   () => props.ticketId,
   (id) => {

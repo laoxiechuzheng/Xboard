@@ -1,5 +1,6 @@
-import type { CommissionContext, LedgerLite, WithdrawCandidate } from '@/api/affiliate'
-import { fmtCents } from '@/views/finance/affiliate/money'
+import type { CommissionContext, LedgerLite, PayoutDefaults, WithdrawCandidate } from '@/api/affiliate'
+import type { CommissionUpdateResult } from '@/api/user'
+import { fmtCents, maskWithdrawAccount } from '@/views/finance/affiliate/money'
 import { formatTime } from '@/utils/format'
 
 export const INT_MAX_CENTS = 2147483647
@@ -20,6 +21,8 @@ export interface PanelState {
   userNote: string
   adminNote: string
   key: string | null
+  autoReplyTicket?: boolean
+  replyTicketId?: number | null
 }
 
 export interface CommissionUpdateFields {
@@ -33,6 +36,8 @@ export interface CommissionUpdateFields {
   commission_user_note?: string
   commission_admin_note?: string
   commission_idempotency_key?: string
+  commission_auto_reply_ticket?: true
+  commission_reply_ticket_id?: number
 }
 
 export const invalidMessages = {
@@ -116,6 +121,7 @@ export function intentFingerprint(state: PanelState): string {
   return JSON.stringify([
     Math.round((state.currentYuan ?? 0) * 100), state.baselineCents, mode === 'add' ? 'admin_add' : state.type,
     state.selectedTicketId, state.method.trim(), state.account.trim(), state.userNote.trim(), state.adminNote.trim(),
+    state.autoReplyTicket ?? false, state.replyTicketId ?? null,
   ])
 }
 
@@ -167,4 +173,156 @@ export function appendPhrase(current: string, phrase: string): string {
   const existing = current.trim()
   if (!existing) return phrase
   return existing.includes(phrase) ? current : existing + '；' + phrase
+}
+
+export const yuanToCents = (value: number | null) => value === null ? null : Math.round(value * 100)
+export function parseCommissionYuanCents(input: string): number | null {
+  const text = input.trim()
+  if (!/^(?:\d+\.?\d{0,2}|\.\d{1,2})$/.test(text)) return null
+  const cents = Math.round(Number(text) * 100)
+  return Number.isSafeInteger(cents) ? cents : null
+}
+export const payoutTargetCents = (balance: number, amount: number) => balance - amount
+
+export function initialPayoutPresentation(defaults?: PayoutDefaults) {
+  if (defaults?.ticket_id == null) return 'hidden'
+  if (defaults.reason === 'requested_amount_already_settled') return 'settled'
+  if (defaults.reason === 'insufficient_commission_balance') return 'disabled'
+  return defaults.should_auto_expand ? 'expanded' : 'collapsed'
+}
+
+export type ReplyTarget =
+  | { kind: 'self' | 'none' }
+  | { kind: 'closed'; ticket_id: number }
+  | { kind: 'withdraw' | 'regular'; ticket_id: number; subject: string | null; shouldDefaultCheck: boolean }
+
+export const canReply = (target: ReplyTarget): target is Extract<ReplyTarget, { kind: 'withdraw' | 'regular' }> =>
+  target.kind === 'withdraw' || target.kind === 'regular'
+
+export function resolveReplyTarget(ctx: CommissionContext | null, selected: WithdrawCandidate | undefined, manuallySelected: boolean, isSelf: boolean): ReplyTarget {
+  if (isSelf) return { kind: 'self' }
+  if (manuallySelected && !selected) return { kind: 'none' }
+  if (manuallySelected && selected?.status === 1) return { kind: 'closed', ticket_id: selected.ticket_id }
+  const openSelected = selected && (selected.status === 0 || (selected.status === null && isActionable(selected)))
+  if (manuallySelected && openSelected) {
+    return { kind: 'withdraw', ticket_id: selected.ticket_id, subject: selected.subject, shouldDefaultCheck: true }
+  }
+  const target = ctx?.default_reply_ticket
+  if (target?.status === 0) {
+    return { kind: target.is_withdraw_ticket ? 'withdraw' : 'regular', ticket_id: target.ticket_id,
+      subject: target.subject, shouldDefaultCheck: target.should_default_check }
+  }
+  if (ctx?.default_reply_ticket === undefined && openSelected) {
+    return { kind: 'withdraw', ticket_id: selected.ticket_id, subject: selected.subject, shouldDefaultCheck: true }
+  }
+  return { kind: 'none' }
+}
+
+// Match the ledger service's plain-text normalization before masking or counting code points.
+const removeControls = (value: string) => value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+const singleLine = (value: string) => removeControls(value).replace(/\r\n|\r|\n/g, ' ').trim()
+const plainText = (value: string) => value.replaceAll('<', '＜').replaceAll('>', '＞')
+
+export function buildDefaultPayoutUserNote(payoutCents: number | null, method: string, account: string): string {
+  const prefix = `已打款 ${payoutCents === null ? '{金额}' : (payoutCents / 100).toFixed(2)} 元`
+  const cleanMethod = singleLine(method)
+  let masked = maskWithdrawAccount(singleLine(account))
+  const render = () => prefix + (cleanMethod || masked
+    ? `（${[cleanMethod, masked && '账号 ' + masked].filter(Boolean).join(' · ')}）` : '')
+  let result = render()
+  if ([...result].length <= 255) return result
+  if (masked !== null) {
+    const avail = 255 - ([...result].length - [...masked].length)
+    if (avail >= 2) {
+      masked = [...masked].slice(0, avail - 1).join('') + '…'
+      result = render()
+    }
+  }
+  return [...result].length <= 255 ? result : [...result].slice(0, 254).join('') + '…'
+}
+
+export interface ReplyPreview {
+  beforePlaceholders: string
+  afterPlaceholders: string
+}
+
+export function buildPayoutReplyPreview({ email, method, account, payoutCents, baseline, selectedTicketId, replyTarget,
+  requested, settled, userNote }: {
+  email: string; method: string; account: string; payoutCents: number; baseline: number; selectedTicketId: number | null;
+  replyTarget: ReplyTarget; requested: number | null; settled: number; userNote: string;
+}): ReplyPreview {
+  const afterBalance = payoutTargetCents(baseline, payoutCents)
+  const cumulative = settled + payoutCents
+  const partial = selectedTicketId !== null && canReply(replyTarget) && replyTarget.ticket_id === selectedTicketId
+    && requested !== null && requested > 0 && cumulative < requested && afterBalance > 0
+  const masked = maskWithdrawAccount(singleLine(account))
+  const cleanLine = (value: string) => plainText(singleLine(value))
+  const note = plainText(removeControls(userNote)).replace(/\r\n|\r/g, '\n').replace(/\n(?:[ \t]*\n){2,}/g, '\n\n').trim()
+  const contact = '若尚未到账或对明细有疑问，请直接回复联系我们，感谢您的支持。'
+  const close = '如确认收款无误，可随时关闭本工单；'
+  const ending = partial
+    ? `本笔为分批打款（本工单累计已打 ${fmtCents(cumulative)} / 申请 ${fmtCents(requested)}），当前账户剩余佣金 ${fmtCents(afterBalance)}，后续打款完成后会继续同步。`
+    : (afterBalance > 0 ? `当前剩余佣金 ${fmtCents(afterBalance)} 已保留在您的账户中，可继续累计使用。` : '') + close
+  return {
+    beforePlaceholders: [
+      `您好，您的佣金提现已完成${partial ? '部分' : ''}打款，本次打款与佣金变动明细如下：`, '',
+      `用户账号：${cleanLine(email)}`, `提现方式：${cleanLine(method)}`,
+      ...(masked === null ? [] : [`收款账号：${cleanLine(masked)}`]),
+      `本次打款：${fmtCents(payoutCents)}`, `扣除前佣金：${fmtCents(baseline)}`, `扣除后佣金：${fmtCents(afterBalance)}`, '',
+    ].join('\n'),
+    afterPlaceholders: (note ? `\n打款说明：${note}` : '') + '\n\n' + ending + contact,
+  }
+}
+
+export interface QuickPayoutState extends Omit<PanelState, 'currentYuan' | 'type' | 'baselineCents'> {
+  baselineCents: number; payoutCents: number | null
+}
+
+export function payoutBlocker(state: QuickPayoutState, saving = false): { message: string; field?: CommissionField } {
+  if (state.payoutCents === null) return { message: '请输入打款金额' }
+  if (!Number.isSafeInteger(state.payoutCents) || state.payoutCents <= 0) return { message: '打款金额需大于 ¥0.00' }
+  if (state.payoutCents > state.baselineCents) return { message: '超过当前佣金余额' }
+  if (!state.method.trim()) return { message: '请填写提现方式', field: 'method' }
+  if (saving) return { message: '正在保存用户资料…' }
+  if (state.conflict) return { message: state.conflict.kind === 'balance' ? '请先采用最新余额' : '请重新生成提交标识' }
+  if (state.selectedTicketId === null) return { message: '请选择提现工单' }
+  return validateCommission(payoutPanelState(state))
+}
+
+export function payoutPanelState(state: QuickPayoutState): PanelState {
+  return { ...state, type: 'withdraw_payout', currentYuan: payoutTargetCents(state.baselineCents, state.payoutCents ?? 0) / 100 }
+}
+
+export function buildQuickPayoutPayload(id: number, state: QuickPayoutState): { id: number } & CommissionUpdateFields {
+  return { id, ...buildCommissionPayload(payoutPanelState(state)),
+    ...(state.autoReplyTicket && state.replyTicketId != null
+      ? { commission_auto_reply_ticket: true, commission_reply_ticket_id: state.replyTicketId } : {}),
+  }
+}
+
+export function payoutFeedback(result: CommissionUpdateResult) {
+  const reply = result.ticket_reply
+  const amount = `已扣除 ${fmtCents(Math.abs(result.amount))}`
+  if (result.idempotent_replay || reply.reason === 'idempotent_replay') return {
+    tone: 'info', icon: 'repeat', text: '这是一次重复提交，服务器已返回首次扣款结果，未重复扣款或回复',
+    toast: '该笔扣款此前已成功，未重复扣除',
+  } as const
+  if (reply.status === 'replied') return {
+    tone: 'success', icon: 'success', text: `已自动回复工单 #${reply.ticket_id}` + (reply.ticket_subject ? `「${reply.ticket_subject}」` : ''),
+    toast: reply.notify_warnings.length ? `${amount}，工单 #${reply.ticket_id} 已写入回复（站外推送/邮件通知降级，可忽略）`
+      : `${amount}，并已自动回复工单 #${reply.ticket_id}`,
+  } as const
+  if (reply.status === 'failed') return {
+    tone: 'warning', icon: 'warning', text: '扣款已生效，但自动回复工单失败，请前往工单手动回复（勿重复扣款）',
+    toast: `${amount}，但自动回复工单失败，请前往工单手动回复`,
+  } as const
+  if (reply.reason === 'not_requested') return {
+    tone: 'success', icon: 'success', text: '未勾选自动回复，工单未变更', toast: `${amount} 已记录在案`,
+  } as const
+  const explanations = {
+    no_open_ticket: '用户当前无未关闭工单', ticket_closed: `工单 #${reply.ticket_id} 已在扣款前关闭`,
+    ticket_not_found: `工单 #${reply.ticket_id} 已不存在`, self_operation_skipped: '编辑自己账号时跳过', missing_admin_id: '未识别管理员身份',
+  }
+  const reason = explanations[reply.reason as keyof typeof explanations] ?? '工单回复状态不可用'
+  return { tone: 'info', icon: 'info', text: `未自动回复工单：${reason}`, toast: `${amount}；未自动回复工单（${reason}）` } as const
 }

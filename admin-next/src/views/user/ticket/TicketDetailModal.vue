@@ -23,6 +23,12 @@ const userEditShow = ref(false)
 const editTicketId = ref<number | null>(null)
 const trafficShow = ref(false)
 const focusUser = ref<TicketUser | null>(null)
+const workspace = ref<InstanceType<typeof TicketWorkspace> | null>(null)
+
+function onUserSaved() {
+  workspace.value?.reload()
+  emit('changed')
+}
 
 function openUserInfo(u: TicketUser, ticketId: number) {
   focusUser.value = u
@@ -46,6 +52,7 @@ function openTraffic(u: TicketUser) {
   >
     <ticket-workspace
       v-if="ticketId"
+      ref="workspace"
       :ticket-id="ticketId"
       :status="status"
       mobile
@@ -59,6 +66,7 @@ function openTraffic(u: TicketUser) {
     <div class="ticket-dialog" role="dialog" aria-modal="true">
       <ticket-workspace
         v-if="ticketId"
+        ref="workspace"
         :ticket-id="ticketId"
         :status="status"
         :mobile="false"
@@ -70,8 +78,7 @@ function openTraffic(u: TicketUser) {
     </div>
   </n-modal>
 
-  <!-- Saved user changes (e.g. email) show up in the list now and in the detail on the next 5 s poll. -->
-  <user-edit-drawer v-model:show="userEditShow" :user-id="focusUser?.id ?? null" :ticket-id="editTicketId" @saved="emit('changed')" />
+  <user-edit-drawer v-model:show="userEditShow" :user-id="focusUser?.id ?? null" :ticket-id="editTicketId" @saved="onUserSaved" @view-ticket="workspace?.reload($event)" />
   <traffic-record-dialog v-model:show="trafficShow" :user-id="focusUser?.id ?? null" :email="focusUser?.email ?? ''" />
 </template>
 

@@ -4,6 +4,7 @@ namespace App\Http\Controllers\V2\Admin;
 
 use App\Exceptions\ApiException;
 use App\Exceptions\CommissionConflictException;
+use App\Helpers\ResponseEnum;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Admin\UserGenerate;
 use App\Http\Requests\Admin\UserSendMail;
@@ -16,8 +17,10 @@ use App\Models\Plan;
 use App\Models\TrafficCycle;
 use App\Models\User;
 use App\Models\UserLoginLog;
+use App\Services\AffiliateQueryService;
 use App\Services\AuthService;
 use App\Services\CommissionLedgerService;
+use App\Services\CommissionPayoutTicketReplyService;
 use App\Services\NodeSyncService;
 use App\Services\Plugin\HookManager;
 use App\Services\UserService;
@@ -295,13 +298,19 @@ class UserController extends Controller
             }
             $params['group_id'] = $plan->group_id;
         }
-        // 处理邀请用户
-        if ($request->input('invite_user_email') && $inviteUser = User::byEmail($request->input('invite_user_email'))->first()) {
-            $params['invite_user_id'] = $inviteUser->id;
-        } else {
-            $params['invite_user_id'] = null;
+        $nonCommissionFields = array_diff(array_keys($params), ['id', 'commission_balance']);
+        $hasCycleIntent = $cycleOptions['cycle_mode'] !== null
+            || $cycleOptions['cycle_quota_scope'] !== null
+            || $cycleOptions['cycle_ends_at'] !== null
+            || $cycleOptions['cycle_note_set'];
+        $isCommissionOnlyUpdate = $commissionOptions !== [] && $nonCommissionFields === [] && !$hasCycleIntent;
+        $preserveInviter = $isCommissionOnlyUpdate && !$request->exists('invite_user_email');
+        if (!$preserveInviter) {
+            $inviteEmail = $request->input('invite_user_email');
+            $params['invite_user_id'] = $inviteEmail ? User::byEmail($inviteEmail)->first()?->id : null;
         }
 
+        $adminId = $request->user()?->id;
         try {
             if ($target !== null) {
                 $target = (int) $target;
@@ -321,7 +330,7 @@ class UserController extends Controller
             HookManager::call('admin.user.update.before', ['user' => $user, 'params' => $params, 'request' => $request]);
 
             $result = app(CommissionLedgerService::class)->applyAdminUserUpdate(
-                $user, $params, $cycleOptions, $commissionOptions, $request->user()?->id, $rawPassword,
+                $user, $params, $cycleOptions, $commissionOptions, $adminId, $rawPassword, $preserveInviter,
             );
         } catch (CommissionConflictException $e) {
             return $this->fail([409, $e->getMessage()], $e->payload());
@@ -341,7 +350,34 @@ class UserController extends Controller
             HookManager::call('admin.user.update.after', ['user' => $user->refresh(), 'params' => $params, 'request' => $request]);
         }
 
-        return $this->success(true);
+        $ledger = $result['ledger'];
+        if ($ledger === null) {
+            return $this->success(true);
+        }
+
+        $autoReply = (bool) ($commissionOptions['commission_auto_reply_ticket'] ?? false);
+        $ticketReply = match (true) {
+            !$autoReply => CommissionPayoutTicketReplyService::skipped('not_requested', requested: false),
+            $result['idempotent_replay'] => CommissionPayoutTicketReplyService::skipped('idempotent_replay'),
+            default => app(CommissionPayoutTicketReplyService::class)->reply(
+                $user, $ledger, $adminId, $commissionOptions['commission_reply_ticket_id'] ?? null, $result['user_note_auto_generated'],
+            ),
+        };
+
+        return $this->success(true, ResponseEnum::HTTP_OK, ['commission_result' => [
+            'idempotent_replay' => $result['idempotent_replay'],
+            'ledger_id' => (int) $ledger->id,
+            'type' => $ledger->type,
+            'amount' => $ledger->amount,
+            'before_balance' => $ledger->before_balance,
+            'after_balance' => $ledger->after_balance,
+            'ticket_id' => $ledger->ticket_id,
+            'withdraw_method' => $ledger->withdraw_method,
+            'withdraw_account_masked' => AffiliateQueryService::maskPayoutWithdrawAccount($ledger->withdraw_account),
+            'user_note' => $ledger->user_note,
+            'user_note_auto_generated' => $result['user_note_auto_generated'],
+            'ticket_reply' => $ticketReply,
+        ]]);
     }
 
     // Export users to CSV.

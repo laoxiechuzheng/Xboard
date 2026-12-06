@@ -152,6 +152,35 @@ export interface WithdrawCandidate {
   created_at: number
 }
 
+export interface OpenTicketSummary {
+  ticket_id: number
+  subject: string | null
+  status: number
+  reply_status: number
+  level: number
+  is_withdraw_ticket: boolean
+  source: WithdrawCandidate['source']
+  created_at: number
+}
+
+export interface DefaultReplyTicket extends OpenTicketSummary {
+  match_reason: 'focused_open_ticket' | 'latest_open_withdraw_ticket' | 'latest_open_ticket'
+  should_default_check: boolean
+}
+
+export interface PayoutDefaults {
+  should_auto_expand: boolean
+  ticket_id: number | null
+  withdraw_method: string | null
+  withdraw_account: string | null
+  withdraw_account_masked: string | null
+  suggested_payout_cents: number | null
+  remaining_requested_cents: number | null
+  clipped_by_balance: boolean
+  reason: 'focused_actionable_withdraw_ticket' | 'single_actionable_withdraw_ticket' | 'multiple_actionable_withdraw_tickets'
+    | 'no_actionable_withdraw_ticket' | 'requested_amount_already_settled' | 'insufficient_commission_balance'
+}
+
 export interface CommissionContext {
   user: {
     id: number
@@ -172,6 +201,9 @@ export interface CommissionContext {
   focused_ticket: (WithdrawCandidate & { is_withdraw_ticket: boolean }) | null
   withdraw_tickets: WithdrawCandidate[]
   recent_ledger: LedgerLite[]
+  latest_open_ticket?: OpenTicketSummary | null
+  default_reply_ticket?: DefaultReplyTicket | null
+  payout_defaults?: PayoutDefaults
 }
 
 type Options = { silent?: boolean; signal?: AbortSignal }

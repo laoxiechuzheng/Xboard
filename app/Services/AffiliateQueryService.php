@@ -69,6 +69,18 @@ class AffiliateQueryService
         };
     }
 
+    public static function cleanPayoutLine(?string $value): string
+    {
+        $value = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', $value ?? '');
+
+        return trim(preg_replace('/\r\n|\r|\n/', ' ', $value));
+    }
+
+    public static function maskPayoutWithdrawAccount(?string $account): ?string
+    {
+        return self::maskWithdrawAccount(self::cleanPayoutLine($account));
+    }
+
     public static function likeEscape(string $value): string
     {
         return strtr($value, ['\\' => '\\\\', '%' => '\\%', '_' => '\\_']);
@@ -739,7 +751,10 @@ class AffiliateQueryService
             throw new ApiException('用户不存在', 400202);
         }
 
-        $focused = $ticketId === null ? null : $this->ticketCandidates($userId)->where('t.id', $ticketId)->first();
+        $focused = $this->commissionTicketCandidate($userId, $ticketId);
+        $openTickets = $this->openCommissionTicketCandidates($userId);
+        $openWithdrawals = $openTickets->filter(fn (object $row) => $this->withdrawSource($row) !== null);
+        $openWithdrawCount = $openWithdrawals->count();
         $structured = DB::table('v2_commission_withdraw_request as w')->where('w.user_id', $userId)
             ->leftJoin('v2_ticket as t', fn ($join) => $join->on('t.id', '=', 'w.ticket_id')->on('t.user_id', '=', 'w.user_id'))
             ->select('w.ticket_id', 't.subject', 't.status', 't.level', 'w.id as request_id', 'w.withdraw_method', 'w.withdraw_account', 'w.requested_amount', 'w.balance_snapshot')
@@ -751,6 +766,7 @@ class AffiliateQueryService
             $candidates = $structured->concat($legacy->orderByDesc('t.created_at')->orderByDesc('t.id')->limit(10 - $structured->count())->get());
         }
 
+        $candidates = $openWithdrawals->concat($candidates)->unique('ticket_id');
         $ids = $candidates->pluck('ticket_id');
         if ($focused) {
             $ids->push($focused->ticket_id);
@@ -760,7 +776,7 @@ class AffiliateQueryService
             ->select('ticket_id')->selectRaw('COUNT(*) AS payout_count, SUM(ABS(amount)) AS payout_amount')->groupBy('ticket_id')->get()->keyBy('ticket_id');
         $withdrawTickets = $candidates->map(fn (object $row) => $this->withdrawCandidate($row, $payouts->get($row->ticket_id)))
             ->sortBy(fn (array $row) => [in_array($row['candidate_state'], ['pending', 'partially_settled'], true) ? 0 : 1, -$row['created_at'], -$row['ticket_id']])
-            ->values()->all();
+            ->slice(0, max(10, $openWithdrawCount))->values()->all();
         $focusedTicket = $focused ? $this->withdrawCandidate($focused, $payouts->get($focused->ticket_id))
             + ['is_withdraw_ticket' => $this->withdrawSource($focused) !== null] : null;
         $balance = (int) $user->commission_balance;
@@ -784,6 +800,92 @@ class AffiliateQueryService
             'focused_ticket' => $focusedTicket,
             'withdraw_tickets' => $withdrawTickets,
             'recent_ledger' => $this->recentCommissionLedger($userId),
+            'latest_open_ticket' => $openTickets->isEmpty() ? null : $this->replyTicketSummary($openTickets->first()),
+            'default_reply_ticket' => $this->defaultReplyTicket($focused, $openTickets),
+            'payout_defaults' => $this->payoutDefaults($focusedTicket, $withdrawTickets, $balance),
+        ];
+    }
+
+    public function commissionTicketCandidate(int $userId, ?int $ticketId): ?object
+    {
+        return $ticketId === null ? null : $this->ticketCandidates($userId)->where('t.id', $ticketId)->first();
+    }
+
+    public function openCommissionTicketCandidates(int $userId): Collection
+    {
+        return $this->ticketCandidates($userId)->where('t.status', Ticket::STATUS_OPENING)
+            ->orderByDesc('t.created_at')->orderByDesc('t.id')->limit(20)->get();
+    }
+
+    public function defaultReplyTicket(?object $focused, Collection $openTickets): ?array
+    {
+        if ($focused !== null && (int) $focused->status === Ticket::STATUS_OPENING) {
+            return $this->replyTicketSummary($focused) + ['match_reason' => 'focused_open_ticket', 'should_default_check' => true];
+        }
+
+        $withdrawal = $openTickets->first(fn (object $row) => $this->withdrawSource($row) !== null);
+        if ($withdrawal !== null) {
+            return $this->replyTicketSummary($withdrawal) + ['match_reason' => 'latest_open_withdraw_ticket', 'should_default_check' => true];
+        }
+
+        $latest = $openTickets->first();
+
+        return $latest === null ? null : $this->replyTicketSummary($latest) + ['match_reason' => 'latest_open_ticket', 'should_default_check' => false];
+    }
+
+    private function replyTicketSummary(object $row): array
+    {
+        $source = $this->withdrawSource($row);
+
+        return [
+            'ticket_id' => (int) $row->ticket_id,
+            'subject' => $row->subject,
+            'status' => (int) $row->status,
+            'reply_status' => (int) $row->reply_status,
+            'level' => (int) $row->level,
+            'is_withdraw_ticket' => $source !== null,
+            'source' => $source,
+            'created_at' => $this->intOrNull($row->created_at),
+        ];
+    }
+
+    private function payoutDefaults(?array $focused, array $withdrawTickets, int $balance): array
+    {
+        $actionable = fn (array $ticket): bool => in_array($ticket['candidate_state'], ['pending', 'partially_settled'], true);
+        if (($focused['is_withdraw_ticket'] ?? false) && $actionable($focused)) {
+            $selected = $focused;
+            $reason = 'focused_actionable_withdraw_ticket';
+        } else {
+            $candidates = array_values(array_filter($withdrawTickets, $actionable));
+            $selected = $candidates[0] ?? null;
+            $reason = match (count($candidates)) {
+                0 => 'no_actionable_withdraw_ticket',
+                1 => 'single_actionable_withdraw_ticket',
+                default => 'multiple_actionable_withdraw_tickets',
+            };
+        }
+
+        $requested = $selected['requested_amount'] ?? null;
+        $remaining = $requested === null ? null : max(0, $requested - $selected['settled_payout_amount']);
+        $shouldExpand = $selected !== null && $remaining !== 0 && $balance > 0;
+        if ($remaining === 0) {
+            $reason = 'requested_amount_already_settled';
+        } elseif ($selected !== null && $balance <= 0) {
+            $reason = 'insufficient_commission_balance';
+        }
+
+        $structured = ($selected['source'] ?? null) === 'structured';
+
+        return [
+            'should_auto_expand' => $shouldExpand,
+            'ticket_id' => $selected['ticket_id'] ?? null,
+            'withdraw_method' => $structured ? $selected['withdraw_method'] : null,
+            'withdraw_account' => $structured ? $selected['withdraw_account'] : null,
+            'withdraw_account_masked' => $structured ? $selected['withdraw_account_masked'] : null,
+            'suggested_payout_cents' => $shouldExpand && $remaining !== null ? min($balance, $remaining) : null,
+            'remaining_requested_cents' => $remaining,
+            'clipped_by_balance' => $shouldExpand && $remaining !== null && $remaining > $balance,
+            'reason' => $reason,
         ];
     }
 
@@ -791,7 +893,7 @@ class AffiliateQueryService
     {
         return DB::table('v2_ticket as t')->where('t.user_id', $userId)
             ->leftJoin('v2_commission_withdraw_request as w', fn ($join) => $join->on('w.ticket_id', '=', 't.id')->on('w.user_id', '=', 't.user_id'))
-            ->select('t.id as ticket_id', 't.subject', 't.status', 't.level', 't.created_at', 'w.id as request_id', 'w.withdraw_method', 'w.withdraw_account', 'w.requested_amount', 'w.balance_snapshot');
+            ->select('t.id as ticket_id', 't.subject', 't.status', 't.reply_status', 't.level', 't.created_at', 'w.id as request_id', 'w.withdraw_method', 'w.withdraw_account', 'w.requested_amount', 'w.balance_snapshot');
     }
 
     private function whereLegacyWithdraw(Builder $query): Builder

@@ -1,10 +1,12 @@
-// Dev-only in-memory mock of the panel API, for UI work on the traffic cycle pages without a backend.
+// Dev-only in-memory mock of the panel API. All accounts, tickets and payments are fictional.
 // Enable with XBOARD_DEV_MOCK=1 in admin-next/.env.development.local (or the environment) and run `pnpm dev`;
 // XBOARD_DEV_MOCK=legacy mimics a panel without the traffic cycle backend (404 + legacy log rows).
 // vite.config.ts only adds this plugin for `vite dev`, so it never reaches the build. All data is fake.
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Plugin } from 'vite'
 import type { AffiliateOrderRow, CommissionContext, CommissionState, InviteRow, LedgerRow, LedgerType, OrderSummary, WithdrawCandidate } from '../src/api/affiliate.ts'
+import type { CommissionUpdateResult } from '../src/api/user.ts'
+import { fmtCents, maskWithdrawAccount } from '../src/views/finance/affiliate/money.ts'
 
 type Json = Record<string, unknown>
 
@@ -847,7 +849,7 @@ function userRow(u: MockUser): Json {
   return {
     id: u.id,
     email: u.email,
-    invite_user_id: null,
+    invite_user_id: u.id === PAYOUT_USER_ID ? payoutInviter : null,
     telegram_id: null,
     balance: 0,
     commission_balance: (commissionBalances.get(u.id) ?? 0) / 100,
@@ -1039,7 +1041,7 @@ function fetchMockTicket(q: URLSearchParams, res: ServerResponse) {
         is_from_user: true,
         is_from_admin: false,
         user: ticketUserBrief(ticket.user_id),
-      }],
+      }, ...(mockPayoutMessages.get(ticket.id) ?? [])],
     })
   }
 
@@ -1121,7 +1123,7 @@ function paginate<T>(rows: T[], page: number, size: number) {
 const affiliateMeta = { currency: 'CNY', currency_symbol: '¥' }
 const withdrawMethods = ['支付宝', 'USDT']
 const commissionBalances = new Map([[3711, 25000], [3720, 99999], [7002, -1200]])
-const recordedCommissionWrites = new Map<string, string>()
+const recordedCommissionWrites = new Map<string, { signature: string; result: CommissionUpdateResult }>()
 
 const affiliateOrders: AffiliateOrderRow[] = ([
   'confirmed', 'pending_confirm', 'paying', 'order_unpaid', 'order_cancelled', 'order_discounted', 'no_commission', 'invalid', 'settled_zero',
@@ -1207,6 +1209,60 @@ const withdrawCandidates: WithdrawCandidate[] = [
   { ticket_id: 8014, subject: '[提现申请] USDT 分批打款', status: 0, source: 'structured', withdraw_method: 'USDT', withdraw_account: 'TQn9Y2kh7395ZqtxfsLPwAgwR1r6KcbLSE', withdraw_account_masked: 'TQn9****bLSE', requested_amount: 30000, balance_snapshot: 30000, settled_payout_count: 2, settled_payout_amount: 15000, candidate_state: 'partially_settled', created_at: nowTs() - DAY },
   { ticket_id: 8015, subject: '[提现申请] 历史工单', status: 0, source: 'legacy_ticket_heuristic', withdraw_method: null, withdraw_account: null, withdraw_account_masked: null, requested_amount: null, balance_snapshot: null, settled_payout_count: 0, settled_payout_amount: 0, candidate_state: 'pending', created_at: nowTs() - 2 * DAY },
 ]
+
+const PAYOUT_USER_ID = 1080
+const payoutCases = ['single', 'no-amount', 'multi', 'legacy-ticket', 'regular', 'none', 'self', 'slow', 'warnings',
+  'failed', 'conflict', 'settled', 'closed', 'zero'] as const
+type PayoutCase = typeof payoutCases[number]
+let payoutCase: PayoutCase | null = null
+let payoutInviter: number | null = null
+let payoutTickets: WithdrawCandidate[] = []
+let payoutLedger: CommissionContext['recent_ledger'] = []
+const mockPayoutMessages = new Map<number, Json[]>()
+let nextLedger = 1024
+
+function resetPayoutFixture(fixture: PayoutCase) {
+  payoutCase = fixture
+  payoutInviter = 999999
+  const before = USERS.findIndex(({ id }) => id === PAYOUT_USER_ID)
+  if (before >= 0) USERS.splice(before, 1)
+  USERS.unshift({ ...USERS.find(({ id }) => id === 3711)!, id: PAYOUT_USER_ID, email: fixture === 'self' ? 'admin@example.com' : 'alice@example.com' })
+  commissionBalances.set(PAYOUT_USER_ID, fixture === 'zero' ? 0 : 21438)
+  recordedCommissionWrites.clear()
+  mockPayoutMessages.clear()
+  delete lastWrites.update
+  nextLedger = 1024
+  for (let i = TICKETS.length - 1; i >= 0; i--) if (TICKETS[i].user_id === PAYOUT_USER_ID) TICKETS.splice(i, 1)
+  const main: WithdrawCandidate = {
+    ...withdrawCandidates[0], ticket_id: 108, subject: '[提现申请] 本工单由系统自动开启', balance_snapshot: 21438,
+    created_at: nowTs() - 1800,
+  }
+  if (fixture === 'no-amount') main.requested_amount = null
+  if (fixture === 'legacy-ticket') Object.assign(main, {
+    source: 'legacy_ticket_heuristic', withdraw_method: null, withdraw_account: null, withdraw_account_masked: null, requested_amount: null,
+  })
+  if (fixture === 'settled') Object.assign(main, { settled_payout_amount: 20000, settled_payout_count: 1 })
+  if (fixture === 'none' || fixture === 'regular') main.status = 1
+  payoutTickets = [main]
+  if (fixture === 'multi' || fixture === 'closed') payoutTickets.push({
+    ...withdrawCandidates[1], ticket_id: 109, status: fixture === 'closed' ? 1 : 0,
+    candidate_state: fixture === 'closed' ? 'closed_unsettled' : 'partially_settled',
+  })
+  for (const candidate of payoutTickets) TICKETS.push({
+    id: candidate.ticket_id, user_id: PAYOUT_USER_ID, subject: candidate.subject!, status: candidate.status!, reply_status: 0,
+    level: 2, created_at: candidate.created_at, updated_at: candidate.created_at,
+  })
+  if (fixture === 'regular') TICKETS.push({
+    id: 110, user_id: PAYOUT_USER_ID, subject: '订阅配置咨询', status: 0, reply_status: 0, level: 1,
+    created_at: nowTs() - 900, updated_at: nowTs() - 900,
+  })
+  payoutLedger = [{
+    id: 1023, type: 'withdraw_payout', balance_account: 'commission_balance', amount: -5000,
+    before_balance: 26438, after_balance: 21438, ticket_id: 107, withdraw_method: '支付宝',
+    withdraw_account_masked: '138****5678', user_note: '已打款 50.00 元（支付宝）', admin_note: null,
+    admin_email: 'admin@example.com', created_at: nowTs() - 2 * DAY,
+  }]
+}
 
 function affiliatePage<T, S, M extends object>(rows: T[], summary: S, meta: M, q: URLSearchParams) {
   const { data: items, ...pagination } = paginate(rows, Number(q.get('current') ?? 1), Number(q.get('pageSize') ?? 20))
@@ -1302,35 +1358,85 @@ function filteredLedger(q: URLSearchParams) {
 
 function commissionContext(user: MockUser, ticketId: number): CommissionContext {
   const balance = commissionBalances.get(user.id) ?? 0
-  const candidates = user.id === 3711 ? withdrawCandidates : []
+  const candidates = user.id === PAYOUT_USER_ID ? payoutTickets : user.id === 3711 ? withdrawCandidates : []
   const focused = candidates.find((ticket) => ticket.ticket_id === ticketId)
+  const open = TICKETS.filter((ticket) => ticket.user_id === user.id && ticket.status === 0)
+    .sort((a, b) => b.created_at - a.created_at || b.id - a.id)
+  const summary = (ticket: MockTicket) => {
+    const candidate = candidates.find((row) => row.ticket_id === ticket.id)
+    return {
+      ticket_id: ticket.id, subject: ticket.subject, status: ticket.status, reply_status: ticket.reply_status, level: ticket.level,
+      created_at: ticket.created_at, source: candidate?.source ?? null, is_withdraw_ticket: !!candidate,
+    }
+  }
+  const latest = open[0] ? summary(open[0]) : null
+  const focusedOpen = open.find((row) => row.id === ticketId)
+  const latestWithdraw = open.find((row) => candidates.some((candidate) => candidate.ticket_id === row.id))
+  const defaultTicket = focusedOpen ?? latestWithdraw ?? open[0]
+  const available = candidates.filter(({ candidate_state }) => candidate_state === 'pending' || candidate_state === 'partially_settled')
+  const preferred = focused && available.includes(focused) ? focused : available[0]
+  const remaining = preferred?.requested_amount == null ? null : Math.max(0, preferred.requested_amount - preferred.settled_payout_amount)
+  const canExpand = !!preferred && remaining !== 0 && balance > 0
   return {
-    user: { id: user.id, email: user.email, commission_balance: balance, commission_balance_yuan: balance / 100, invite_user_id: null, invite_user_email: null },
+    user: { id: user.id, email: user.email, commission_balance: balance, commission_balance_yuan: balance / 100,
+      invite_user_id: user.id === PAYOUT_USER_ID ? payoutInviter : null, invite_user_email: null },
     site_config: { ...affiliateMeta, withdraw_close: false, withdraw_methods: withdrawMethods, withdraw_limit_yuan: 200, withdraw_limit_cents: 20000 },
     focused_ticket: focused ? { ...focused, is_withdraw_ticket: true } : null,
     withdraw_tickets: candidates,
-    recent_ledger: affiliateLedger.filter((row) => row.user_id === user.id && row.balance_account === 'commission_balance').slice(0, 5)
+    recent_ledger: user.id === PAYOUT_USER_ID ? payoutLedger.slice(0, 5) : affiliateLedger.filter((row) => row.user_id === user.id && row.balance_account === 'commission_balance').slice(0, 5)
       .map(({ id, type, balance_account, amount, before_balance, after_balance, ticket_id, withdraw_method, withdraw_account_masked, user_note, admin_note, admin_email, created_at }) => ({
         id, type, balance_account, amount, before_balance, after_balance, ticket_id, withdraw_method, withdraw_account_masked, user_note, admin_note, admin_email, created_at,
       })),
+    latest_open_ticket: latest,
+    default_reply_ticket: defaultTicket ? {
+      ...summary(defaultTicket),
+      match_reason: focusedOpen ? 'focused_open_ticket' : latestWithdraw ? 'latest_open_withdraw_ticket' : 'latest_open_ticket',
+      should_default_check: !!(focusedOpen || latestWithdraw),
+    } : null,
+    payout_defaults: {
+      ticket_id: preferred?.ticket_id ?? null, withdraw_method: preferred?.withdraw_method ?? null,
+      withdraw_account: preferred?.withdraw_account ?? null, withdraw_account_masked: preferred?.withdraw_account_masked ?? null,
+      should_auto_expand: canExpand, suggested_payout_cents: canExpand && remaining !== null ? Math.min(balance, remaining) : null,
+      remaining_requested_cents: remaining, clipped_by_balance: canExpand && remaining !== null && remaining > balance,
+      reason: !preferred ? 'no_actionable_withdraw_ticket' : remaining === 0 ? 'requested_amount_already_settled' : balance <= 0
+        ? 'insufficient_commission_balance' : preferred === focused ? 'focused_actionable_withdraw_ticket'
+        : available.length >= 2 ? 'multiple_actionable_withdraw_tickets' : 'single_actionable_withdraw_ticket',
+    },
   }
 }
 
-function updateMockCommission(body: Json, res: ServerResponse) {
+function sendCommissionResult(res: ServerResponse, commission_result: CommissionUpdateResult) {
+  return send(res, 200, { status: 'success', message: '操作成功', data: true, error: null, commission_result })
+}
+
+async function updateMockCommission(body: Json, res: ServerResponse) {
   const target = body.commission_target_balance_cents
-  if (typeof target !== 'number') return ok(res, true)
   const id = Number(body.id)
+  const fixture = id === PAYOUT_USER_ID ? payoutCase : null
+  if (fixture && 'invite_user_email' in body) payoutInviter = null
+  if (typeof target !== 'number') {
+    const user = fixture && userById(id)
+    if (user && typeof body.email === 'string') user.email = body.email
+    if (user && (typeof body.plan_id === 'number' || body.plan_id === null)) user.plan_id = body.plan_id
+    return ok(res, true)
+  }
   const expected = Number(body.commission_expected_balance_cents)
   const current = commissionBalances.get(id) ?? 0
   const key = String(body.commission_idempotency_key ?? '')
   const signature = JSON.stringify(Object.entries(body).sort(([a], [b]) => a.localeCompare(b)))
   const previous = recordedCommissionWrites.get(key)
   if (previous) {
-    if (previous === signature) return ok(res, true)
+    if (previous.signature === signature) {
+      const { result } = previous
+      return sendCommissionResult(res, { ...result, idempotent_replay: true, ticket_reply: {
+        ...result.ticket_reply, status: 'skipped', reason: result.ticket_reply.requested ? 'idempotent_replay' : 'not_requested',
+        message_id: null, notify_warnings: [],
+      } })
+    }
     return send(res, 409, { status: 'fail', message: '该幂等请求标识已被其他操作占用，请刷新页面后重试', data: { conflict_code: 'idempotency_key_conflict' }, error: null })
   }
-  if (expected === 99999 || expected !== current) {
-    const latest = current === 99999 ? 87500 : current
+  if (expected === 99999 || expected !== current || (fixture === 'conflict' && current === 21438)) {
+    const latest = fixture === 'conflict' && current === 21438 ? 16438 : current === 99999 ? 87500 : current
     commissionBalances.set(id, latest)
     return send(res, 409, {
       status: 'fail', message: '该用户佣金余额已发生变化，请刷新确认最新余额后再提交',
@@ -1339,8 +1445,66 @@ function updateMockCommission(body: Json, res: ServerResponse) {
     })
   }
   commissionBalances.set(id, target)
-  if (key) recordedCommissionWrites.set(key, signature)
-  return ok(res, true)
+  const candidate = (fixture ? payoutTickets : withdrawCandidates).find((row) => row.ticket_id === body.commission_ticket_id)
+  const ticket = TICKETS.find((row) => row.id === body.commission_reply_ticket_id && row.user_id === id)
+  const requested = body.commission_auto_reply_ticket === true
+  const type = body.commission_change_type === 'admin_add' ? 'admin_add' : body.commission_change_type === 'admin_deduct' ? 'admin_deduct' : 'withdraw_payout'
+  const result: CommissionUpdateResult = {
+    idempotent_replay: false, ledger_id: nextLedger++, type, amount: target - current, before_balance: current,
+    after_balance: target, ticket_id: candidate?.ticket_id ?? null,
+    withdraw_method: typeof body.commission_withdraw_method === 'string' ? body.commission_withdraw_method : null,
+    withdraw_account_masked: typeof body.commission_withdraw_account === 'string' ? maskWithdrawAccount(body.commission_withdraw_account) : null,
+    user_note: typeof body.commission_user_note === 'string' ? body.commission_user_note : null,
+    user_note_auto_generated: false,
+    ticket_reply: {
+      requested, status: 'skipped', reason: requested ? ticket?.status === 1 ? 'ticket_closed' : 'no_open_ticket' : 'not_requested',
+      ticket_id: ticket?.id ?? null, ticket_subject: ticket?.subject ?? null, message_id: null, notify_warnings: [],
+    },
+  }
+  if (type === 'withdraw_payout' && !result.user_note) {
+    const details = [result.withdraw_method, result.withdraw_account_masked && '账号 ' + result.withdraw_account_masked].filter(Boolean).join(' · ')
+    result.user_note = '已打款 ' + ((current - target) / 100).toFixed(2) + ' 元' + (details ? '（' + details + '）' : '')
+    result.user_note_auto_generated = true
+  }
+  if (fixture === 'slow') await new Promise((resolve) => setTimeout(resolve, 5500))
+  if (requested && ticket?.status === 0 && fixture !== 'self') {
+    if (fixture === 'failed') Object.assign(result.ticket_reply, { status: 'failed', reason: 'reply_write_failed' })
+    else {
+      const repliedAt = nowTs()
+      const processedAt = `${dateKey(repliedAt)} ${new Date(repliedAt * 1000).toTimeString().slice(0, 5)}`
+      const requestedCents = candidate?.requested_amount ?? 0
+      const settledCents = (candidate?.settled_payout_amount ?? 0) + current - target
+      const partial = candidate?.ticket_id === ticket.id && requestedCents > 0 && settledCents < requestedCents && target > 0
+      const ending = partial
+        ? `本笔为分批打款（本工单累计已打 ${fmtCents(settledCents)} / 申请 ${fmtCents(requestedCents)}），当前账户剩余佣金 ${fmtCents(target)}，后续打款完成后会继续同步。`
+        : (target > 0 ? `当前剩余佣金 ${fmtCents(target)} 已保留在您的账户中，可继续累计使用。` : '') + '如确认收款无误，可随时关闭本工单；'
+      const reply = { id: result.ledger_id + 4500, user_id: 1, ticket_id: ticket.id, created_at: repliedAt, updated_at: repliedAt,
+        is_from_user: false, is_from_admin: true, user: { id: 1, email: 'admin@example.com', is_admin: true, is_staff: false },
+        message: [`您好，您的佣金提现已完成${partial ? '部分' : ''}打款，本次打款与佣金变动明细如下：`, '',
+          `用户账号：${userById(id)?.email}`, `提现方式：${result.withdraw_method}`,
+          ...(result.withdraw_account_masked ? [`收款账号：${result.withdraw_account_masked}`] : []),
+          `本次打款：${fmtCents(current - target)}`, `扣除前佣金：${fmtCents(current)}`, `扣除后佣金：${fmtCents(target)}`,
+          `流水编号：#${result.ledger_id}`, `处理时间：${processedAt}`,
+          ...(!result.user_note_auto_generated && result.user_note ? [`打款说明：${result.user_note}`] : []),
+          '', ending + '若尚未到账或对明细有疑问，请直接回复联系我们，感谢您的支持。'].join('\n'),
+      }
+      mockPayoutMessages.set(ticket.id, [...(mockPayoutMessages.get(ticket.id) ?? []), reply])
+      ticket.reply_status = 1
+      ticket.updated_at = reply.updated_at
+      Object.assign(result.ticket_reply, { status: 'replied', reason: null, message_id: reply.id, notify_warnings: fixture === 'warnings' ? ['hook_failed'] : [] })
+    }
+  }
+  if (fixture) {
+    if (candidate) {
+      candidate.settled_payout_amount += current - target
+      candidate.settled_payout_count++
+      candidate.candidate_state = candidate.requested_amount !== null && candidate.settled_payout_amount >= candidate.requested_amount ? 'settled' : 'partially_settled'
+    }
+    payoutLedger.unshift({ ...result, id: result.ledger_id, balance_account: 'commission_balance', admin_note: null,
+      admin_email: 'admin@example.com', created_at: nowTs() })
+  }
+  if (key) recordedCommissionWrites.set(key, { signature, result })
+  return sendCommissionResult(res, result)
 }
 
 function dateKey(ts: number) {
@@ -1478,6 +1642,12 @@ export function devMockApi(mode: string): Plugin {
       server.middlewares.use((req, res, next) => {
         const url = new URL(req.url ?? '/', 'http://mock.local')
         const path = url.pathname
+        if (mode === 'payout' && path === '/__mock/payout-scenario' && req.method === 'POST') {
+          const scenario = payoutCases.find((item) => item === url.searchParams.get('case'))
+          if (!scenario) return send(res, 400, { message: 'Unknown payout fixture' })
+          resetPayoutFixture(scenario)
+          return ok(res, true)
+        }
         if (path === '/__mock/last-writes') return send(res, 200, lastWrites)
         if (path === '/api/v2/passport/auth/login') return ok(res, { auth_data: 'Bearer dev-mock-token', is_admin: true })
         if (path === '/api/v2/user/info') return ok(res, { email: 'admin@example.com', avatar_url: '' })

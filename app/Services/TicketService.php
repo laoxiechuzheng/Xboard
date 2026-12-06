@@ -128,10 +128,19 @@ class TicketService
         return $ticket;
     }
 
+    public function dispatchAdminReplyEmailNotify(Ticket $ticket, TicketMessage $ticketMessage): void
+    {
+        $this->sendEmailNotify($ticket, $ticketMessage, ['content_mode' => 'text']);
+    }
+
     // 半小时内不再重复通知
-    private function sendEmailNotify(Ticket $ticket, TicketMessage $ticketMessage)
+    private function sendEmailNotify(Ticket $ticket, TicketMessage $ticketMessage, array $extraTemplateValues = []): void
     {
         $user = User::find($ticket->user_id);
+        if (!$user || !$user->email) {
+            return;
+        }
+
         $cacheKey = 'ticket_sendEmailNotify_' . $ticket->user_id;
         if (!Cache::get($cacheKey)) {
             Cache::put($cacheKey, 1, 1800);
@@ -143,7 +152,7 @@ class TicketService
                     'name' => admin_setting('app_name', 'XBoard'),
                     'url' => admin_setting('app_url'),
                     'content' => "主题：{$ticket->subject}\r\n回复内容：{$ticketMessage->message}"
-                ]
+                ] + $extraTemplateValues
             ]);
         }
     }
