@@ -106,7 +106,19 @@ export function replyTicket(id: number, message: string) {
   return http.post<boolean>('/ticket/reply', { id, message })
 }
 
-/** Closes the ticket; there is no reopen API. */
+/** Closes the ticket. Use reopenTicket to restore user replies. */
 export function closeTicket(id: number) {
   return http.post<boolean>('/ticket/close', { id })
+}
+
+export function reopenTicket(id: number): Promise<TicketDetail> {
+  return http.post<TicketDetail>('/ticket/reopen', { id })
+}
+
+export function updateTicketMessage(ticketId: number, messageId: number, message: string): Promise<TicketDetail> {
+  return http.post<TicketDetail>('/ticket/update-message', { ticket_id: ticketId, message_id: messageId, message })
+}
+
+export function deleteTicketMessage(ticketId: number, messageId: number): Promise<TicketDetail> {
+  return http.post<TicketDetail>('/ticket/delete-message', { ticket_id: ticketId, message_id: messageId })
 }

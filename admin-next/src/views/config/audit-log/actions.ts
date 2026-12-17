@@ -61,7 +61,18 @@ const GROUPS: { resource: string; title: string; actions: Record<string, string>
     title: '公告',
     actions: { save: '保存公告', update: '更新公告', drop: '删除公告', show: '切换公告显示', sort: '公告排序' },
   },
-  { resource: 'ticket', title: '工单', actions: { fetch: '查询工单', reply: '回复工单', close: '关闭工单' } },
+  {
+    resource: 'ticket',
+    title: '工单',
+    actions: {
+      fetch: '查询工单',
+      reply: '回复工单',
+      close: '关闭工单',
+      reopen: '重新开启工单',
+      update_message: '编辑工单消息',
+      delete_message: '删除工单消息',
+    },
+  },
   {
     resource: 'coupon',
     title: '优惠券',

@@ -184,6 +184,9 @@ class AdminRoute
                 $router->any('/fetch', [TicketController::class, 'fetch']);
                 $router->post('/reply', [TicketController::class, 'reply']);
                 $router->post('/close', [TicketController::class, 'close']);
+                $router->post('/reopen', [TicketController::class, 'reopen']);
+                $router->post('/update-message', [TicketController::class, 'updateMessage']);
+                $router->post('/delete-message', [TicketController::class, 'deleteMessage']);
             });
 
             // Coupon

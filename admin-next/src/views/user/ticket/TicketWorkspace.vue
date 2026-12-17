@@ -13,18 +13,20 @@ import {
   PersonCircleOutline,
   PersonOutline,
   ReceiptOutline,
+  RefreshCircleOutline,
   SendOutline,
   StatsChartOutline,
   TimeOutline,
 } from '@vicons/ionicons5'
 import { ApiError } from '@/api/http'
-import { fetchTicketDetail, replyTicket, type TicketDetail, type TicketUser } from '@/api/ticket'
+import { fetchTicketDetail, reopenTicket, replyTicket, type TicketDetail, type TicketUser } from '@/api/ticket'
+import { message } from '@/utils/discrete'
 import { formatTime } from '@/utils/format'
 import { copyText } from '@/utils/clipboard'
 import TicketSidebar from './TicketSidebar.vue'
 import TicketMessages from './TicketMessages.vue'
 import { renderLevelTag, renderStatusTag } from './TicketTags'
-import { confirmCloseTicket, isClosed, replyDrafts } from './meta'
+import { confirmCloseTicket, confirmDiscardEdit, isClosed, replyDrafts } from './meta'
 
 const POLL_MS = 5000
 
@@ -34,7 +36,7 @@ const props = defineProps<{
   mobile: boolean
 }>()
 const emit = defineEmits<{
-  /** Something changed server-side (reply / close): parent list should reload. */
+  /** List metadata changed server-side. */
   changed: []
   close: []
   'user-info': [TicketUser, number]
@@ -62,7 +64,12 @@ const detail = ref<TicketDetail | null>(null)
 const loading = ref(false)
 const loadError = ref('')
 const sending = ref(false)
+const reopening = ref(false)
+const closing = ref(false)
 const messagesRef = ref<InstanceType<typeof TicketMessages> | null>(null)
+const editing = computed(() => messagesRef.value?.editing ?? false)
+const busy = computed(() => sending.value || reopening.value || closing.value)
+const writing = computed(() => busy.value || messagesRef.value?.writing)
 const inputRef = ref<InstanceType<typeof NInput> | null>(null)
 
 let seq = 0
@@ -91,7 +98,9 @@ async function loadDetail(opts: { quiet?: boolean; force?: boolean } = {}) {
       if (sideStatus.value !== st) sideStatus.value = st
     }
     // A user/Telegram reply arrived while open: refresh the sidebar badges too.
-    if (prev && prev.id === d.id && (prev.updated_at !== d.updated_at || prev.status !== d.status)) {
+    if (prev && prev.id === d.id && (
+      prev.updated_at !== d.updated_at || prev.status !== d.status || prev.reply_status !== d.reply_status
+    )) {
       sideRefresh.value++
     }
   } catch (e) {
@@ -109,8 +118,31 @@ async function loadDetail(opts: { quiet?: boolean; force?: boolean } = {}) {
   }
 }
 
-function select(id: number) {
+function applyUpdate(updatedDetail: TicketDetail, action: 'edit' | 'delete' | 'reopen') {
+  const current = updatedDetail.id === activeId.value
+  if (current) {
+    // Invalidate all earlier reads. Their finally blocks also skip cleanup when obsolete.
+    seq++
+    inflight = false
+    loading.value = false
+    loadError.value = ''
+    detail.value = updatedDetail
+  }
+  if (action === 'edit') return
+  // A different ticket may have been selected while reopening. Only refresh lists in that case.
+  if (current && action === 'reopen' && sideStatus.value === 1) {
+    syncSideFor = null
+    sideStatus.value = 0
+  } else {
+    sideRefresh.value++
+  }
+  emit('changed')
+}
+
+async function select(id: number) {
   if (id !== activeId.value) {
+    if (messagesRef.value?.writing) return
+    if (messagesRef.value?.hasDirtyEdit() && !(await confirmDiscardEdit())) return
     activeId.value = id
     detail.value = null
     loadError.value = ''
@@ -124,7 +156,7 @@ function reload(ticketId = activeId.value) {
   else void loadDetail({ quiet: true, force: true })
 }
 
-defineExpose({ reload })
+defineExpose({ reload, editing })
 
 watch(
   () => props.ticketId,
@@ -161,12 +193,36 @@ const user = computed(() => detail.value?.user ?? null)
 
 async function closeActive() {
   const d = detail.value
-  if (!d) return
-  if (await confirmCloseTicket(d)) {
-    sideRefresh.value++
-    emit('changed')
-    await loadDetail({ quiet: true, force: true })
+  if (!d || writing.value) return
+  closing.value = true
+  try {
+    if (await confirmCloseTicket(d)) {
+      sideRefresh.value++
+      emit('changed')
+      await loadDetail({ quiet: true, force: true })
+    }
+  } finally {
+    closing.value = false
   }
+}
+
+async function reopenActive() {
+  if (!closed.value || writing.value) return
+  reopening.value = true
+  try {
+    const updated = await reopenTicket(activeId.value)
+    applyUpdate(updated, 'reopen')
+    message.success('工单已重新开启')
+  } catch {
+    /* toasted by the HTTP client */
+  } finally {
+    reopening.value = false
+  }
+}
+
+async function closeWorkspace() {
+  if (messagesRef.value?.hasDirtyEdit() && !(await confirmDiscardEdit())) return
+  emit('close')
 }
 
 function openOrders() {
@@ -187,12 +243,12 @@ const draft = computed({
     replyDrafts[activeId.value] = v
   },
 })
-const canSend = computed(() => !sending.value && !!draft.value.trim() && !!detail.value)
+const canSend = computed(() => !writing.value && !!draft.value.trim() && !!detail.value)
 
 async function send() {
   const id = activeId.value
   const text = (replyDrafts[id] ?? '').trim()
-  if (!text || sending.value || !detail.value) return
+  if (!canSend.value) return
   sending.value = true
   try {
     await replyTicket(id, text)
@@ -279,12 +335,27 @@ function onKeydown(e: KeyboardEvent) {
             quaternary
             type="error"
             class="close-ticket"
+            aria-label="关闭工单"
+            :disabled="writing"
             @click="closeActive"
           >
             <template #icon><n-icon><close-circle-outline /></n-icon></template>
             <span v-if="!mobile">关闭工单</span>
           </n-button>
-          <n-button quaternary circle size="small" aria-label="关闭" @click="emit('close')">
+          <n-button
+            v-else-if="detail && closed"
+            size="small"
+            quaternary
+            type="primary"
+            aria-label="重新开启工单"
+            :loading="reopening"
+            :disabled="writing"
+            @click="reopenActive"
+          >
+            <template #icon><n-icon><refresh-circle-outline /></n-icon></template>
+            {{ mobile ? '重开' : '重新开启' }}
+          </n-button>
+          <n-button quaternary circle size="small" aria-label="关闭" @click="closeWorkspace">
             <template #icon><n-icon :size="18"><close-outline /></n-icon></template>
           </n-button>
         </div>
@@ -358,11 +429,14 @@ function onKeydown(e: KeyboardEvent) {
         :ticket-id="activeId"
         :messages="detail?.messages ?? null"
         :loading="loading"
+        :busy="busy"
+        @updated="applyUpdate"
+        @delete-failed="loadDetail({ quiet: true, force: true })"
       />
 
       <footer class="composer">
         <n-alert v-if="closed" type="warning" :show-icon="true" class="closed-hint">
-          该工单已关闭，你仍可以继续回复，新的消息会追加到当前工单（用户端无法再回复）。
+          该工单已关闭，用户端无法再回复。你仍可继续回复（追加到当前工单），或点击右上角「重新开启」恢复处理。
         </n-alert>
         <div class="compose-row">
           <n-input

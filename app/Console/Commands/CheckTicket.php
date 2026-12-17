@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Models\Ticket;
 use Illuminate\Console\Command;
+use Illuminate\Database\Eloquent\Builder;
 
 class CheckTicket extends Command
 {
@@ -31,21 +32,27 @@ class CheckTicket extends Command
         parent::__construct();
     }
 
-    /**
-     * Execute the console command.
-     *
-     * @return mixed
-     */
-    public function handle()
+    public function handle(): void
     {
-        Ticket::where('status', 0)
-            ->where('updated_at', '<=', time() - 24 * 3600)
-            ->where('reply_status', Ticket::REPLY_STATUS_REPLIED)
+        $cutoff = now()->timestamp - 24 * 3600;
+        $this->expiredTickets($cutoff)
+            ->select('id')
             ->lazyById(200)
-            ->each(function ($ticket) {
-                if ($ticket->user_id === $ticket->last_reply_user_id) return;
-                $ticket->status = Ticket::STATUS_CLOSED;
-                $ticket->save();
+            ->each(function (Ticket $ticket) use ($cutoff) {
+                // Recheck the current row atomically, even if the candidate was reopened or emptied.
+                $this->expiredTickets($cutoff)->whereKey($ticket->id)->update([
+                    'status' => Ticket::STATUS_CLOSED,
+                    'updated_at' => now()->timestamp,
+                ]);
             });
+    }
+
+    private function expiredTickets(int $cutoff): Builder
+    {
+        return Ticket::where('status', Ticket::STATUS_OPENING)
+            ->where('updated_at', '<=', $cutoff)
+            ->where('reply_status', Ticket::REPLY_STATUS_REPLIED)
+            ->where(fn (Builder $query) => $query->whereNull('last_reply_user_id')
+                ->orWhereColumn('last_reply_user_id', '!=', 'user_id'));
     }
 }

@@ -45,6 +45,7 @@ function openTraffic(u: TicketUser) {
   <n-drawer
     v-if="appState.isMobile"
     :show="show"
+    :close-on-esc="!workspace?.editing"
     placement="bottom"
     height="92vh"
     :content-style="{ overflow: 'hidden' }"
@@ -62,7 +63,13 @@ function openTraffic(u: TicketUser) {
       @traffic="openTraffic"
     />
   </n-drawer>
-  <n-modal v-else :show="show" :auto-focus="false" @update:show="(v: boolean) => emit('update:show', v)">
+  <n-modal
+    v-else
+    :show="show"
+    :close-on-esc="!workspace?.editing"
+    :auto-focus="false"
+    @update:show="(v: boolean) => emit('update:show', v)"
+  >
     <div class="ticket-dialog" role="dialog" aria-modal="true">
       <ticket-workspace
         v-if="ticketId"

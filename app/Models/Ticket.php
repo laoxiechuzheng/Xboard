@@ -59,6 +59,18 @@ class Ticket extends Model
     {
         return $this->belongsTo(User::class, 'last_reply_user_id', 'id');
     }
+
+    public function loadAdminDetail(): self
+    {
+        $this->load([
+            'messages' => fn ($query) => $query->orderBy('id', 'asc')->with('user:id,email,is_admin,is_staff'),
+            'user',
+            'lastReplyUser:id,email,is_admin,is_staff',
+        ]);
+        $this->messages->each(fn ($message) => $message->setRelation('ticket', $this));
+
+        return $this;
+    }
     
     // 即将删除
     public function message(): HasMany

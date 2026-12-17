@@ -1,11 +1,13 @@
 // Dev-only in-memory mock of the panel API. All accounts, tickets and payments are fictional.
 // Enable with XBOARD_DEV_MOCK=1 in admin-next/.env.development.local (or the environment) and run `pnpm dev`;
 // XBOARD_DEV_MOCK=legacy mimics a panel without the traffic cycle backend (404 + legacy log rows).
+// XBOARD_DEV_MOCK=ticket enables the resettable ticket conversation and payout fixtures.
 // vite.config.ts only adds this plugin for `vite dev`, so it never reaches the build. All data is fake.
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Plugin } from 'vite'
 import type { AffiliateOrderRow, CommissionContext, CommissionState, InviteRow, LedgerRow, LedgerType, OrderSummary, WithdrawCandidate } from '../src/api/affiliate.ts'
 import type { CommissionUpdateResult } from '../src/api/user.ts'
+import type { TicketMessage } from '../src/api/ticket.ts'
 import { fmtCents, maskWithdrawAccount } from '../src/views/finance/affiliate/money.ts'
 
 type Json = Record<string, unknown>
@@ -976,6 +978,7 @@ function orderRow(o: MockOrder): Json {
 // ------------------------------------------------------------------ tickets
 
 interface MockTicket {
+  messages?: TicketMessage[]
   id: number
   user_id: number
   subject: string
@@ -1010,14 +1013,14 @@ function ticketUserBrief(id: number) {
   return user ? { id, email: user.email, is_admin: !!user.is_admin, is_staff: false } : null
 }
 
-function ticketRow(ticket: MockTicket) {
+function ticketRow({ messages, ...ticket }: MockTicket) {
   const user = userById(ticket.user_id)
-  const lastReplyUserId = ticket.reply_status === 1 ? 1 : ticket.user_id
+  const lastReplyUserId = messages ? messages.at(-1)?.user_id ?? null : ticket.reply_status === 1 ? 1 : ticket.user_id
   return {
     ...ticket,
     user: user ? userRow(user) : null,
     last_reply_user_id: lastReplyUserId,
-    last_reply_user: ticketUserBrief(lastReplyUserId),
+    last_reply_user: lastReplyUserId === null ? null : ticketUserBrief(lastReplyUserId),
   }
 }
 
@@ -1031,7 +1034,7 @@ function fetchMockTicket(q: URLSearchParams, res: ServerResponse) {
     if (!ticket) return send(res, 400, { status: 'fail', message: '工单不存在', data: null })
     return ok(res, {
       ...ticketRow(ticket),
-      messages: [{
+      messages: ticket.messages ?? [{
         id: ticket.id,
         user_id: ticket.user_id,
         ticket_id: ticket.id,
@@ -1075,6 +1078,95 @@ function fetchMockTicket(q: URLSearchParams, res: ServerResponse) {
   })
   const { data, total } = paginate(rows, Number(q.get('current') ?? 1), Number(q.get('pageSize') ?? 20))
   return send(res, 200, { data: data.map(ticketRow), total })
+}
+
+// Only the ticket scenario owns mutable conversations, including the original user message.
+function mockMessage(ticketId: number, id: number, admin: boolean, message: string, ts: number): TicketMessage {
+  const userId = admin ? 1 : PAYOUT_USER_ID
+  return {
+    id, ticket_id: ticketId, user_id: userId, user: ticketUserBrief(userId),
+    is_from_admin: admin, is_from_user: !admin, message, created_at: ts, updated_at: ts,
+  }
+}
+
+let nextMessageId = 1000
+function resetTicketFixture() {
+  resetPayoutFixture('single')
+  nextMessageId = 1000
+  const now = nowTs()
+  const created = now - 2 * DAY - 900
+  payoutTickets[0].created_at = created
+  TICKETS.length = 0
+  TICKETS.push({
+    id: 108, user_id: PAYOUT_USER_ID, subject: payoutTickets[0].subject!, level: 2, status: 0, reply_status: 0,
+    created_at: created, updated_at: now - 900,
+    messages: [
+      mockMessage(108, 101, false, '您好，请问这笔佣金提现大概什么时候到账？', created),
+      mockMessage(108, 102, true, '您好，已经收到您的提现申请。\n款项会在审核通过后发出。\n请留意收款账户的到账通知。\n如有其他问题，欢迎继续留言。', created + DAY),
+      mockMessage(108, 103, false, '好的，收到后我会再确认，谢谢！', now - 900),
+    ],
+  }, {
+    id: 109, user_id: PAYOUT_USER_ID, subject: '升级套餐后剩余流量如何结转到新的计费周期？', level: 1, status: 1, reply_status: 0,
+    created_at: now - 3600, updated_at: now - 1800,
+    messages: [
+      mockMessage(109, 201, false, '我想升级套餐，之前剩下的流量还能用吗？', now - 3600),
+      mockMessage(109, 202, true, '您好，升级时可在订单中查看折抵金额和新的流量额度。', now - 2700),
+      mockMessage(109, 203, false, '已经找到订单明细了，谢谢！', now - 1800),
+    ],
+  }, {
+    id: 110, user_id: PAYOUT_USER_ID, subject: '订阅配置咨询', level: 0, status: 0, reply_status: 1,
+    created_at: now - 7200, updated_at: now - 7200 + 19 * 60,
+    messages: Array.from({ length: 20 }, (_, i) => mockMessage(110, 301 + i, i % 2 === 1,
+      i % 2 ? '请刷新订阅，确认已同步最新配置。' : '我已重新导入订阅，需要再刷新吗？', now - 7200 + i * 60)),
+  })
+}
+
+async function mutateMockTicket(path: string, body: Json, res: ServerResponse) {
+  const fail = (message: string) => send(res, 400, { status: 'fail', message, data: null, error: null })
+  const id = path.endsWith('-message') || path === '/__mock/ticket-remove' ? body.ticket_id : body.id
+  const ticket = TICKETS.find((row) => row.id === id)
+  if (!ticket?.messages) return fail('工单不存在')
+  const messages = ticket.messages
+  if (path === '/ticket/reply') {
+    messages.push(mockMessage(ticket.id, nextMessageId++, true, String(body.message), nowTs()))
+    ticket.reply_status = 1
+    ticket.updated_at = nowTs()
+    return ok(res, true)
+  }
+  if (path === '/ticket/reopen' || path === '/ticket/close') {
+    const status = path === '/ticket/close' ? 1 : 0
+    if (!status) await new Promise((resolve) => setTimeout(resolve, 400))
+    if (ticket.status !== status) {
+      ticket.status = status
+      ticket.updated_at = nowTs()
+      const payout = payoutTickets.find((row) => row.ticket_id === id)
+      if (payout) {
+        payout.status = status
+        if (payout.candidate_state !== 'settled') {
+          payout.candidate_state = status ? 'closed_unsettled' : payout.settled_payout_count ? 'partially_settled' : 'pending'
+        }
+      }
+    }
+    if (status) return ok(res, true)
+  } else {
+    if (path !== '/__mock/ticket-remove') await new Promise((resolve) => setTimeout(resolve, path === '/ticket/delete-message' ? 800 : 400))
+    const index = messages.findIndex((row) => row.id === body.message_id)
+    if (index < 0) return fail('工单消息不存在')
+    if (path === '/ticket/update-message') {
+      const text = typeof body.message === 'string' ? body.message.trim() : ''
+      if (!text || Buffer.byteLength(text) > 65535) {
+        return send(res, 422, { message: text ? '消息内容不能超过 65535 字节' : '消息不能为空' })
+      }
+      if (messages[index].message !== text) Object.assign(messages[index], { message: text, updated_at: nowTs() })
+    } else {
+      const previous = messages.at(-1)?.user_id
+      messages.splice(index, 1)
+      const latest = messages.at(-1)
+      ticket.reply_status = latest?.is_from_admin ? 1 : 0
+      if (latest?.user_id !== previous) ticket.updated_at = nowTs()
+    }
+  }
+  return ok(res, { ...ticketRow(ticket), messages })
 }
 
 // ------------------------------------------------------------------ http plumbing
@@ -1478,7 +1570,7 @@ async function updateMockCommission(body: Json, res: ServerResponse) {
       const ending = partial
         ? `本笔为分批打款（本工单累计已打 ${fmtCents(settledCents)} / 申请 ${fmtCents(requestedCents)}），当前账户剩余佣金 ${fmtCents(target)}，后续打款完成后会继续同步。`
         : (target > 0 ? `当前剩余佣金 ${fmtCents(target)} 已保留在您的账户中，可继续累计使用。` : '') + '如确认收款无误，可随时关闭本工单；'
-      const reply = { id: result.ledger_id + 4500, user_id: 1, ticket_id: ticket.id, created_at: repliedAt, updated_at: repliedAt,
+      const reply = { id: ticket.messages ? nextMessageId++ : result.ledger_id + 4500, user_id: 1, ticket_id: ticket.id, created_at: repliedAt, updated_at: repliedAt,
         is_from_user: false, is_from_admin: true, user: { id: 1, email: 'admin@example.com', is_admin: true, is_staff: false },
         message: [`您好，您的佣金提现已完成${partial ? '部分' : ''}打款，本次打款与佣金变动明细如下：`, '',
           `用户账号：${userById(id)?.email}`, `提现方式：${result.withdraw_method}`,
@@ -1488,7 +1580,8 @@ async function updateMockCommission(body: Json, res: ServerResponse) {
           ...(!result.user_note_auto_generated && result.user_note ? [`打款说明：${result.user_note}`] : []),
           '', ending + '若尚未到账或对明细有疑问，请直接回复联系我们，感谢您的支持。'].join('\n'),
       }
-      mockPayoutMessages.set(ticket.id, [...(mockPayoutMessages.get(ticket.id) ?? []), reply])
+      if (ticket.messages) ticket.messages.push(reply)
+      else mockPayoutMessages.set(ticket.id, [...(mockPayoutMessages.get(ticket.id) ?? []), reply])
       ticket.reply_status = 1
       ticket.updated_at = reply.updated_at
       Object.assign(result.ticket_reply, { status: 'replied', reason: null, message_id: reply.id, notify_warnings: fixture === 'warnings' ? ['hook_failed'] : [] })
@@ -1639,9 +1732,21 @@ export function devMockApi(mode: string): Plugin {
     name: 'xboard-dev-mock',
     apply: 'serve',
     configureServer(server) {
+      if (mode === 'ticket') resetTicketFixture()
       server.middlewares.use((req, res, next) => {
         const url = new URL(req.url ?? '/', 'http://mock.local')
         const path = url.pathname
+        if (mode === 'ticket' && req.method === 'POST') {
+          if (path === '/__mock/ticket-scenario') {
+            resetTicketFixture()
+            return ok(res, true)
+          }
+          if (path === '/__mock/ticket-remove') {
+            return mutateMockTicket(path, {
+              ticket_id: Number(url.searchParams.get('ticket_id')), message_id: Number(url.searchParams.get('message_id')),
+            }, res)
+          }
+        }
         if (mode === 'payout' && path === '/__mock/payout-scenario' && req.method === 'POST') {
           const scenario = payoutCases.find((item) => item === url.searchParams.get('case'))
           if (!scenario) return send(res, 400, { message: 'Unknown payout fixture' })
@@ -1653,6 +1758,19 @@ export function devMockApi(mode: string): Plugin {
         if (path === '/api/v2/user/info') return ok(res, { email: 'admin@example.com', avatar_url: '' })
         const m = path.match(/^\/api\/v2\/[^/]+(\/.*)$/)
         if (!m) return next()
+        if (mode === 'ticket') {
+          if (req.method === 'POST' && /^\/ticket\/(reply|close|reopen|update-message|delete-message)$/.test(m[1])) {
+            return readBody(req).then((body) => mutateMockTicket(m[1], body, res))
+              .catch((e: unknown) => send(res, 500, { message: String(e) }))
+          }
+          if (m[1] === '/stat/getStatUser') {
+            const ts = at(-1)
+            return send(res, 200, { data: [{
+              id: 1, user_id: Number(url.searchParams.get('user_id')), server_rate: '1.00', u: GB, d: 2 * GB,
+              record_type: 'd', record_at: ts, created_at: ts, updated_at: ts,
+            }], total: 1 })
+          }
+        }
         handle(m[1], url.searchParams, req, res, legacy).catch((e: unknown) => send(res, 500, { message: String(e) }))
       })
       server.config.logger.info(`  [dev-mock] panel API mocked (${legacy ? 'legacy panel' : 'traffic cycle backend'})`)

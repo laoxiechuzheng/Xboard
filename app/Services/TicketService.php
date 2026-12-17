@@ -18,6 +18,10 @@ class TicketService
     {
         try {
             DB::beginTransaction();
+            // A deletion may have changed the last author since the caller loaded this ticket.
+            // Compare dirty fields against the locked row and keep the caller's model for hooks.
+            $locked = $this->lockTicket($ticket->id);
+            $ticket->setRawAttributes($locked->getAttributes(), true);
             $ticketMessage = TicketMessage::create([
                 'user_id' => $userId,
                 'ticket_id' => $ticket->id,
@@ -51,6 +55,80 @@ class TicketService
         }
         HookManager::call('ticket.reply.admin.after', [$ticket, $ticketMessage]);
         $this->sendEmailNotify($ticket, $ticketMessage);
+    }
+
+    public function reopenByAdmin(int $ticketId): Ticket
+    {
+        return DB::transaction(function () use ($ticketId) {
+            $ticket = $this->lockTicket($ticketId);
+            if ((int) $ticket->status !== Ticket::STATUS_OPENING) {
+                $ticket->status = Ticket::STATUS_OPENING;
+                $ticket->updated_at = $ticket->freshTimestamp();
+                if (!$ticket->save()) {
+                    throw new ApiException('重新开启工单失败', 500);
+                }
+            }
+
+            // Materialize the response while the parent lock still serializes ticket writes.
+            return $ticket->loadAdminDetail();
+        });
+    }
+
+    public function updateMessageByAdmin(int $ticketId, int $messageId, string $message): Ticket
+    {
+        return DB::transaction(function () use ($ticketId, $messageId, $message) {
+            $ticket = $this->lockTicket($ticketId);
+            $entry = $this->lockMessage($ticket, $messageId);
+            if ($entry->message !== $message) {
+                $entry->message = $message;
+                $entry->updated_at = $entry->freshTimestamp();
+                if (!$entry->save()) {
+                    throw new ApiException('编辑工单消息失败', 500);
+                }
+            }
+
+            return $ticket->loadAdminDetail();
+        });
+    }
+
+    public function deleteMessageByAdmin(int $ticketId, int $messageId): Ticket
+    {
+        return DB::transaction(function () use ($ticketId, $messageId) {
+            $ticket = $this->lockTicket($ticketId);
+            $entry = $this->lockMessage($ticket, $messageId);
+            if (!$entry->delete()) {
+                throw new ApiException('删除工单消息失败', 500);
+            }
+
+            // The parent lock serializes replies. Do not lock a scan on unindexed ticket_id.
+            $latest = TicketMessage::where('ticket_id', $ticket->id)
+                ->orderByDesc('id')->first(['id', 'user_id']);
+            $ticket->last_reply_user_id = $latest?->user_id;
+            $ticket->reply_status = $latest && (int) $latest->user_id !== (int) $ticket->user_id
+                ? Ticket::REPLY_STATUS_REPLIED
+                : Ticket::REPLY_STATUS_WAITING;
+            if ($ticket->isDirty(['reply_status', 'last_reply_user_id']) && !$ticket->save()) {
+                throw new ApiException('更新工单回复状态失败', 500);
+            }
+
+            return $ticket->loadAdminDetail();
+        });
+    }
+
+    private function lockTicket(int $ticketId): Ticket
+    {
+        return Ticket::whereKey($ticketId)->lockForUpdate()->first()
+            ?? throw new ApiException('工单不存在', 400202);
+    }
+
+    private function lockMessage(Ticket $ticket, int $messageId): TicketMessage
+    {
+        $entry = TicketMessage::whereKey($messageId)->lockForUpdate()->first();
+        if (!$entry || (int) $entry->ticket_id !== (int) $ticket->id) {
+            throw new ApiException('工单消息不存在', 400202);
+        }
+
+        return $entry;
     }
 
     public function createTicket($userId, $subject, $level, $message)

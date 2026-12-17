@@ -22,7 +22,7 @@ class PlanObserver
         User::where('plan_id', $plan->id)
             ->where('banned', 0)
             ->where(function ($query) {
-                $query->where('expired_at', '>', time())
+                $query->where('expired_at', '>', now()->timestamp)
                     ->orWhereNull('expired_at');
             })
             ->lazyById(500)
